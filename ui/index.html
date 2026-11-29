@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NIKKE T10 装备计算器</title>
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 56px Ark Tactical Topbar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">
+          <img src="assets/logo.png" alt="NIKKE T10 装备计算器" class="brand-logo-img" />
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>NIKKE T10 装备计算器</h1>
+            <span class="ol-tag">OVERLOAD OPTIMIZER</span>
+          </div>
+          <span class="subtitle">ARK TACTICAL TERMINAL · 词条与数值联合 MDP 求解引擎</span>
+        </div>
+      </div>
+
+      <!-- Center Segmented Control -->
+      <nav class="nav-segmented" id="nav-tabs" role="tablist">
+        <button class="nav-seg-btn active" data-tab="single" role="tab" aria-selected="true">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6">
+            <polygon points="8,1.5 14,5 14,11 8,14.5 2,11 2,5"/>
+            <circle cx="8" cy="8" r="2"/>
+          </svg>
+          <span>单件最优洗练</span>
+        </button>
+        <button class="nav-seg-btn" data-tab="quad" role="tab" aria-selected="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="2" y="2" width="5" height="5" rx="1"/>
+            <rect x="9" y="2" width="5" height="5" rx="1"/>
+            <rect x="2" y="9" width="5" height="5" rx="1"/>
+            <rect x="9" y="9" width="5" height="5" rx="1"/>
+          </svg>
+          <span>四件套全局规划</span>
+        </button>
+      </nav>
+
+      <!-- Right Compact Utility Triggers -->
+      <div class="topbar-actions">
+        <button class="btn-tac-ghost" id="btn-top-clear" title="清空当前页面装备栏">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4.5 4.5l.7 8.5h5.6l.7-8.5"/>
+          </svg>
+          <span>一键清空</span>
+        </button>
+        <button class="btn-tac-ghost" id="btn-advanced-rules" title="展开/收起规则与费用参数">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="8" cy="8" r="2.5"/>
+            <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4"/>
+          </svg>
+          <span>规则参数</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Tactical Resource & Custom Lock Ratio Bar -->
+    <section class="cost-bar">
+      <div class="cost-group">
+        <label class="tac-switch" title="启用后 MDP 会自动判断用蓝石头永久锁还是自订密钥临时锁更省">
+          <input type="checkbox" id="cfg-allow-temp" checked />
+          <span class="tac-switch-track"></span>
+          <span>启用自订密钥(临时锁)判断</span>
+        </label>
+      </div>
+
+      <div class="cost-divider"></div>
+
+      <div class="cost-group" id="key-rate-group">
+        <span class="cost-label">密钥折算</span>
+        <div class="rate-presets">
+          <button class="chip-tac" data-rate="40">40:1 紧缺</button>
+          <button class="chip-tac active" data-rate="60">60:1 基准</button>
+          <button class="chip-tac" data-rate="100">100:1 宽裕</button>
+          <button class="chip-tac" data-rate="200">200:1 溢出</button>
+        </div>
+        <div class="mono-input-pill">
+          <input type="number" id="cfg-keys-per-stone" value="60" min="5" max="1000" step="5" />
+          <span>密钥 = 1 石</span>
+        </div>
+      </div>
+
+      <div class="cost-group right">
+        <span class="cost-label">持有密钥库存</span>
+        <div class="mono-input-pill">
+          <input type="number" id="cfg-avail-keys" placeholder="不限" min="0" max="99999" step="10" />
+          <span>KEY</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Advanced Rules Drawer -->
+    <section class="advanced-drawer hidden" id="advanced-drawer">
+      <div class="adv-grid">
+        <div class="adv-item">
+          <label>永久锁第 1 条</label>
+          <div class="mono-input-pill"><input type="number" id="cfg-perm1" value="2" min="0" max="10" step="1" /><span>石</span></div>
+        </div>
+        <div class="adv-item">
+          <label>永久锁第 2 条</label>
+          <div class="mono-input-pill"><input type="number" id="cfg-perm2" value="3" min="0" max="10" step="1" /><span>石</span></div>
+        </div>
+        <div class="adv-item">
+          <label>临时锁第 1 条</label>
+          <div class="mono-input-pill"><input type="number" id="cfg-temp1" value="20" min="1" max="200" step="5" /><span>密钥</span></div>
+        </div>
+        <div class="adv-item">
+          <label>临时锁第 2 条</label>
+          <div class="mono-input-pill"><input type="number" id="cfg-temp2" value="30" min="1" max="200" step="5" /><span>密钥</span></div>
+        </div>
+        <div class="adv-item wide">
+          <label class="tac-switch">
+            <input type="checkbox" id="cfg-temp-adds-stone" checked />
+            <span class="tac-switch-track"></span>
+            <span>临时锁同步计入洗练锁数加价（官方实装：锁1条洗耗2石，锁2条洗耗3石）</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Workspace -->
+    <main class="main-content">
+
+      <!-- ================= TAB 1: UNIFIED SINGLE PIECE ================= -->
+      <section class="tab-panel active" id="tab-single">
+        <div class="two-col">
+          <!-- Left Column: T10 Gear Slot Panel + Target Matrix -->
+          <div class="col-left">
+            <div class="tac-panel chamfer">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <span class="panel-code">01</span>
+                  <h2>当前 T10 超载装备槽位</h2>
+                </div>
+                <button class="btn-tac-xs" id="eff-reset-gear">一键清空</button>
+              </div>
+
+              <div class="slot-stack" id="eff-slot-editor"></div>
+
+              <!-- Bottom Action Bar with Live Roll Cost & Chamfered Compute Button -->
+              <div class="gear-action-footer">
+                <div class="live-roll-cost" id="live-roll-cost"></div>
+                <button class="btn-tactical-primary chamfer-sm" id="btn-compute-single">
+                  <span>执行最优解计算</span>
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M3 8h10M9 4l4 4-4 4"/>
+                  </svg>
+                </button>
+              </div>
+              <p class="micro-note">
+                槽位概率 <span class="mono">100% / 50% / 30%</span> · 档位分布 <span class="mono">T1–5(60%) / T6–10(35%) / T11–15(5%)</span> · 首次晋升固定 <span class="mono">T11</span>
+              </p>
+            </div>
+
+            <div class="tac-panel chamfer">
+              <div class="panel-head">
+                <div class="panel-title-wrap">
+                  <span class="panel-code">02</span>
+                  <h2>目标毕业条件（词条 + 最低数值）</h2>
+                </div>
+                <div class="seg-mini" id="eff-mode-seg">
+                  <button class="seg-mini-btn active" data-mode="count">数量+必选</button>
+                  <button class="seg-mini-btn" data-mode="score">权重评分</button>
+                </div>
+              </div>
+
+              <!-- 3-choice Quick Batch Tier Bar -->
+              <div class="batch-tier-bar">
+                <span class="strip-label">有效词条数值一键设定</span>
+                <div class="batch-tier-btns" id="batch-tier-btns">
+                  <button class="tier-preset-btn" data-btier="1">不限</button>
+                  <button class="tier-preset-btn tp-blue" data-btier="12">蓝字</button>
+                  <button class="tier-preset-btn tp-black" data-btier="15">黑字</button>
+                </div>
+              </div>
+
+              <!-- Count Mode -->
+              <div id="eff-mode-count">
+                <div class="field-row">
+                  <label>目标有效词条总数</label>
+                  <div class="seg-mini" id="eff-target-count">
+                    <button class="seg-mini-btn" data-cnt="1">至少 1 条</button>
+                    <button class="seg-mini-btn active" data-cnt="2">至少 2 条</button>
+                    <button class="seg-mini-btn" data-cnt="3">3 条全有效</button>
+                  </div>
+                </div>
+
+                <div class="affix-role-grid" id="eff-role-grid"></div>
+                <div class="role-legend">
+                  <span><i class="dot dot-req"></i>必选</span>
+                  <span><i class="dot dot-des"></i>有效</span>
+                  <span><i class="dot dot-ign"></i>忽略</span>
+                  <span><i class="dot dot-forb"></i>避雷（如水阿禁装弹）</span>
+                </div>
+              </div>
+
+              <!-- Score Mode -->
+              <div id="eff-mode-score" class="hidden">
+                <div class="field-row">
+                  <label>目标最低总分（达到各自等级计分）</label>
+                  <div class="mono-input-pill">
+                    <input type="number" id="eff-min-score" value="2.4" min="0.2" max="6" step="0.1" />
+                    <span>PTS</span>
+                  </div>
+                </div>
+                <div class="score-weight-list" id="eff-weight-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Column: Strategy HUD & Probability Analysis -->
+          <div class="col-right">
+            <div class="pulse-bar hidden" id="single-loading-bar"></div>
+            <div id="eff-result-container" class="result-stack">
+              <div class="standby-box">
+                <div class="standby-code">SYSTEM STANDBY</div>
+                <p>正在初始化方舟 MDP 求解引擎…</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= TAB 2: QUAD 4-PIECE PLANNER ================= -->
+      <section class="tab-panel" id="tab-quad">
+        <div class="quad-layout">
+          <div class="tac-panel chamfer">
+            <div class="panel-head">
+              <div class="panel-title-wrap">
+                <span class="panel-code">01</span>
+                <h2>全身 4 件 T10 装备现状</h2>
+              </div>
+              <button class="btn-tac-xs" id="quad-clear-all">一键清空</button>
+            </div>
+            <div class="quad-gear-grid" id="quad-gear-grid"></div>
+          </div>
+
+          <div class="tac-panel chamfer">
+            <div class="panel-head">
+              <div class="panel-title-wrap">
+                <span class="panel-code">02</span>
+                <h2>全身词条总数目标（0~4 件）</h2>
+              </div>
+              <div class="head-actions">
+                <div class="mono-input-pill">
+                  <span>最低总有效</span>
+                  <input type="number" id="quad-min-total" value="10" min="1" max="12" step="1" />
+                  <span>/ 12</span>
+                </div>
+                <button class="btn-tactical-primary btn-sm chamfer-sm" id="btn-solve-quad">
+                  <span>计算全局最优分配</span>
+                </button>
+              </div>
+            </div>
+            <div class="quad-needs-grid" id="quad-needs-grid"></div>
+            <div class="quad-forb-row">
+              <span class="strip-label">避雷词条（严禁出现）</span>
+              <div id="quad-forb-chips" class="inline-chips"></div>
+            </div>
+          </div>
+
+          <div class="pulse-bar hidden" id="quad-loading-bar"></div>
+          <div id="quad-result-container" class="result-stack">
+            <div class="standby-box">
+              <div class="standby-code">QUAD PLANNER READY</div>
+              <p>正在计算四件套全局最优蓝石头分配方案…</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
