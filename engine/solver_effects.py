@@ -261,7 +261,11 @@ class EffectsMDPSolver:
                     used[sid] -= 1
 
         recurse(0, [EMPTY, EMPTY, EMPTY], dict(base_used), 1.0)
-        return [(self.config_to_idx[cfg], p) for cfg, p in dist.items()]
+        out = [(self.config_to_idx[cfg], p) for cfg, p in dist.items()]
+        total_p = sum(p for _, p in out)
+        if abs(total_p - 1.0) > 1e-9:
+            raise ValueError(f"Roll distribution not normalized: sum={total_p}")
+        return out
 
     def _build_roll_distributions(self) -> None:
         # Collect all unique locked_sig tuples needed by any roll action
@@ -889,19 +893,26 @@ class EffectsMDPSolver:
         cfg = self.configs[cfg_idx]
         act_type, param = best_act
 
-        # If best action is PERM_LOCK or PERM_UNLOCK, inspect the roll right after it
+        # If best action is PERM_LOCK or PERM_UNLOCK, follow the policy chain to the next roll
         eff_state = state_idx
         eff_perm = perm_mask
+        cur_act = best_act
+        visited = {eff_state}
+        while cur_act[0] in ("PERM_LOCK", "PERM_UNLOCK"):
+            if cur_act[0] == "PERM_LOCK":
+                eff_perm = eff_perm | cur_act[1]
+            else:
+                eff_perm = eff_perm & ~cur_act[1]
+            eff_state = self.state_to_idx[(cfg_idx, eff_perm)]
+            if eff_state in visited:
+                return None
+            visited.add(eff_state)
+            cur_act = self.policy[eff_state]
+
         eff_temp = 0
-        if act_type == "PERM_LOCK":
-            eff_perm = perm_mask | param
-            eff_state = self.state_to_idx[(cfg_idx, eff_perm)]
-        elif act_type == "PERM_UNLOCK":
-            eff_perm = perm_mask & ~param
-            eff_state = self.state_to_idx[(cfg_idx, eff_perm)]
-        elif act_type == "TEMP_REROLL":
-            eff_temp = param
-        elif act_type not in ("REROLL",):
+        if cur_act[0] == "TEMP_REROLL":
+            eff_temp = cur_act[1]
+        elif cur_act[0] != "REROLL":
             return None
 
         sig = self._locked_sig(cfg, eff_perm | eff_temp)

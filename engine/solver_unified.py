@@ -1,17 +1,23 @@
-"""Exact Unified MDP Solver for NIKKE T10 Overload Gear (变更效果 + 重设数值 联合最优).
+"""Unified MDP Solver for NIKKE T10 Overload Gear (变更效果 + 重设数值 联合最优).
 
-Solves the FULL two-operation decision process in ONE exact MDP:
+Solves the two-operation decision process in ONE joint MDP using LOW/HIGH tier compression:
 - Actions at every state (slot_0, slot_1, slot_2, perm_lock_mask):
   1. STOP (when both affix types AND their target minimum tiers are satisfied)
   2. OVERLOAD (initial T9M -> T10, cost 1 stone, fixed Tier 11)
   3. PERM_LOCK / PERM_UNLOCK (blue stone permanent lock, upfront 2 / 3 stones, unlock free)
   4. CHANGE_EFFECTS (with 0 locks, perm locks, or Custom Lock temp locks):
      rerolls unlocked slots' existence (100%/50%/30%), affix types (exact weighted without
-     replacement), AND random 1-15 tier (60%/35%/5% exact cumulative hit probability).
+     replacement), AND random 1-15 tier (60%/35%/5% cumulative hit probability, with Rule 2
+     non-repeat adjustment when an unlocked slot rolls the same affix at the same position).
   5. RESET_VALUES (with 0 locks, perm locks, or Custom Lock temp locks):
-     keeps exact affix types intact and rerolls ONLY the 1-15 value tiers of unlocked slots!
-- Uses locked-slice sorted prefix-sum Keep-vs-Apply self-loop elimination so even joint
-  affix+tier state spaces solve to machine precision in milliseconds!
+     keeps exact affix types intact and rerolls ONLY the 1-15 value tiers of unlocked slots
+     with Rule 2 per-slot non-repeat renormalization.
+- Modeling accuracy note:
+  - The immediate step from the user's current gear uses exact concrete tiers (1-15).
+  - Subsequent MDP states compress tiers into LOW (< target) / HIGH (>= target) with conditional
+    expected Rule-2 transition probabilities (typical LOW-compression approximation error ~0.07%-0.11%
+    when chasing high tiers, keeping joint solve time in milliseconds).
+  - Pure-effect goals (all target tiers == 1) have zero tier-compression error.
 """
 
 from __future__ import annotations
@@ -346,7 +352,11 @@ class UnifiedMDPSolver:
                     used[c.cls_id] -= 1
 
         recurse(0, [EMPTY_SYM, EMPTY_SYM, EMPTY_SYM], dict(base_used), 1.0)
-        return [(self.config_to_idx[cfg], p) for cfg, p in dist.items()]
+        out = [(self.config_to_idx[cfg], p) for cfg, p in dist.items()]
+        total_p = sum(p for _, p in out)
+        if abs(total_p - 1.0) > 1e-9:
+            raise ValueError(f"Effect distribution not normalized: sum={total_p}")
+        return out
 
     def _build_effect_distributions(self) -> None:
         self.overload_dist = self._compute_eff_dist((-1, -1, -1), is_initial_overload=True)
@@ -380,7 +390,7 @@ class UnifiedMDPSolver:
         total_lock_mask: int,
         cur_tiers: Optional[Sequence[int]] = None,
     ) -> List[Tuple[int, float]]:
-        """Exact distribution over resulting cfg_idx on Reset Values (Rule 2 non-repeat)."""
+        """Distribution over resulting cfg_idx on Reset Values (Rule 2 per-slot non-repeat; exact on cur_tiers, LOW/HIGH conditional average otherwise)."""
         var_slots: List[Tuple[int, UnifiedAffixClass, float]] = []
         for i in range(3):
             if (total_lock_mask & (1 << i)) or cfg[i] == EMPTY_SYM:
@@ -411,6 +421,9 @@ class UnifiedMDPSolver:
                     p *= (1.0 - p_h)
             if p > 0.0:
                 out.append((self.config_to_idx[(cur[0], cur[1], cur[2])], p))
+        total_p = sum(p for _, p in out)
+        if abs(total_p - 1.0) > 1e-9:
+            raise ValueError(f"Reset-values distribution not normalized: sum={total_p}")
         return out
 
     def _locked_sig(self, cfg: Tuple[int, int, int], total_mask: int) -> Tuple[int, int, int]:
@@ -1202,32 +1215,32 @@ class UnifiedMDPSolver:
 
         eff_state = state_idx
         eff_pm = pm
+        cur_act = best_act
+        visited = {eff_state}
+        while cur_act[0] in ("PERM_LOCK", "PERM_UNLOCK"):
+            if cur_act[0] == "PERM_LOCK":
+                eff_pm = eff_pm | cur_act[1]
+            else:
+                eff_pm = eff_pm & ~cur_act[1]
+            eff_state = self.state_to_idx[(cfg_idx, eff_pm)]
+            if eff_state in visited:
+                return None
+            visited.add(eff_state)
+            cur_act = self.policy[eff_state]
+
         eff_tm = 0
         op_mode = "EFF"
-
-        if at == "PERM_LOCK":
-            eff_pm = pm | param
-            eff_state = self.state_to_idx[(cfg_idx, eff_pm)]
-            nxt_act = self.policy[eff_state]
-            if nxt_act[0] in ("VAL_REROLL", "VAL_TEMP_REROLL"):
-                op_mode = "VAL"
-                eff_tm = nxt_act[1] if nxt_act[0] == "VAL_TEMP_REROLL" else 0
-            elif nxt_act[0] == "EFF_TEMP_REROLL":
-                eff_tm = nxt_act[1]
-        elif at == "PERM_UNLOCK":
-            eff_pm = pm & ~param
-            eff_state = self.state_to_idx[(cfg_idx, eff_pm)]
-            nxt_act = self.policy[eff_state]
-            if nxt_act[0] in ("VAL_REROLL", "VAL_TEMP_REROLL"):
-                op_mode = "VAL"
-        elif at == "EFF_TEMP_REROLL":
-            eff_tm = param
-        elif at == "VAL_REROLL":
+        if cur_act[0] == "EFF_REROLL":
+            op_mode = "EFF"
+        elif cur_act[0] == "EFF_TEMP_REROLL":
+            op_mode = "EFF"
+            eff_tm = cur_act[1]
+        elif cur_act[0] == "VAL_REROLL":
             op_mode = "VAL"
-        elif at == "VAL_TEMP_REROLL":
+        elif cur_act[0] == "VAL_TEMP_REROLL":
             op_mode = "VAL"
-            eff_tm = param
-        elif at != "EFF_REROLL":
+            eff_tm = cur_act[1]
+        else:
             return None
 
         if op_mode == "EFF":

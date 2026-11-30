@@ -227,7 +227,10 @@ def tier_hit_prob_excluding(min_tier: int, cur_tier: int) -> float:
 
 
 def expected_hit_prob_from_low(min_tier: int) -> float:
-    """Conditional expected Reset-Values hit prob for an unlocked LOW line (tier < min_tier)."""
+    """Single-step conditional average Reset-Values hit prob over compressed LOW tiers (tier < min_tier).
+
+    Used as a fast LOW/HIGH compression approximation for future MDP states (~0.07%-0.11% error vs full T1-T15).
+    """
     mt = max(1, min(15, int(min_tier)))
     if mt <= 1:
         return 1.0
@@ -241,7 +244,10 @@ def expected_hit_prob_from_low(min_tier: int) -> float:
 
 
 def expected_hit_prob_from_high(min_tier: int) -> float:
-    """Conditional expected Reset-Values stay-HIGH prob for an unlocked HIGH line (tier >= min_tier)."""
+    """Single-step conditional average Reset-Values stay-HIGH prob over compressed HIGH tiers (tier >= min_tier).
+
+    Exact for min_tier >= 11 (uniform 1% tier weights); conditional average approximation for min_tier <= 10.
+    """
     mt = max(1, min(15, int(min_tier)))
     high_mass = sum(TIER_PROBS[mt - 1:])
     if high_mass <= 1e-12:
