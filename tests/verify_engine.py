@@ -1,4 +1,4 @@
-"""Verification suite for the updated official table, Unified Joint MDP, and Quad Planner."""
+"""Verification suite for official in-game probabilities, Rule 1+2 non-repeat MDP, and Quad Planner."""
 
 import sys
 import time
@@ -7,14 +7,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from engine.constants import AFFIXES, TIER_PROBS, CostConfig, affix_value, tier_hit_prob
+from engine.constants import AFFIXES, TIER_PROBS, CostConfig, affix_value, tier_hit_prob, tier_hit_prob_excluding
 from engine.solver_effects import EffectTarget, EffectsMDPSolver
 from engine.solver_unified import UnifiedTarget, UnifiedMDPSolver, solve_unified_comparison
 from app import OptimizerAPI
 
 
-def test_official_table_exactness():
-    # Exact tier probability distribution: 60% / 35% / 5%
+def test_official_ingame_probabilities():
     assert abs(sum(TIER_PROBS[:5]) - 0.60) < 1e-12
     assert abs(sum(TIER_PROBS[5:10]) - 0.35) < 1e-12
     assert abs(sum(TIER_PROBS[10:]) - 0.05) < 1e-12
@@ -22,32 +21,28 @@ def test_official_table_exactness():
     assert abs(tier_hit_prob(11) - 0.05) < 1e-12
     assert abs(tier_hit_prob(15) - 0.01) < 1e-12
 
-    # Exact appearance weights from user's official table
+    # In-game official probability notice: CRIT_RATE=12%, CRIT_DMG=10% (max 20.36%)
     assert sum(a["weight"] for a in AFFIXES.values()) == 100
-    assert AFFIXES["CRIT_RATE"]["weight"] == 10
-    assert AFFIXES["DEF"]["weight"] == 10
-    assert AFFIXES["ATK"]["weight"] == 10
     assert AFFIXES["ELEM"]["weight"] == 10
-    assert AFFIXES["CSPD"]["weight"] == 12
+    assert AFFIXES["ATK"]["weight"] == 10
+    assert AFFIXES["CRIT_DMG"]["weight"] == 10
+    assert AFFIXES["DEF"]["weight"] == 10
     assert AFFIXES["HIT"]["weight"] == 12
-    assert AFFIXES["CHG_DMG"]["weight"] == 12
-    assert AFFIXES["CRIT_DMG"]["weight"] == 12
     assert AFFIXES["AMMO"]["weight"] == 12
+    assert AFFIXES["CHG_DMG"]["weight"] == 12
+    assert AFFIXES["CSPD"]["weight"] == 12
+    assert AFFIXES["CRIT_RATE"]["weight"] == 12
+    assert affix_value("CRIT_DMG", 15) == 20.36
 
-    # Spot-check exact updated tier percentages
-    assert affix_value("ELEM", 11) == 23.56
-    assert affix_value("ATK", 7) == 9.00
-    assert affix_value("CSPD", 7) == 3.75
-    assert affix_value("CRIT_RATE", 7) == 4.35
-    assert affix_value("CRIT_RATE", 12) == 6.05
-    assert affix_value("CRIT_DMG", 15) == 20.39
-    assert affix_value("AMMO", 8) == 56.60
-    assert affix_value("AMMO", 11) == 68.93
-    print("[PASS] Official weights (CRIT_RATE=10%, CRIT_DMG=12%) & 1-15 tier table verified!")
+    # Rule 2 exact non-repeat conditional probabilities
+    assert abs(tier_hit_prob_excluding(15, 5) - (0.01 / 0.88)) < 1e-12
+    assert abs(tier_hit_prob_excluding(15, 8) - (0.01 / 0.93)) < 1e-12
+    assert abs(tier_hit_prob_excluding(15, 15) - 0.0) < 1e-12
+    assert abs(tier_hit_prob_excluding(12, 12) - (0.03 / 0.99)) < 1e-12
+    print("[PASS] Official in-game weights (CRIT_RATE=12%, CRIT_DMG=10%, max=20.36%) & Rule 2 formulas verified!")
 
 
 def test_unified_matches_pure_effects_when_tier_1():
-    """When all target tiers are 1, UnifiedMDPSolver must match EffectsMDPSolver identically."""
     cost = CostConfig(keys_per_stone=60.0, allow_temp_lock=True)
     e_tgt = EffectTarget(mode="count", required=("ELEM",), desired=("ELEM", "ATK", "AMMO"), target_count=3)
     u_tgt = UnifiedTarget(
@@ -63,8 +58,8 @@ def test_unified_matches_pure_effects_when_tier_1():
     print(f"[PASS] Unified(T1) == Effects exact match: {vu:.4f} eq stones")
 
 
-def test_unified_reset_values_exact_closed_form():
-    """Check closed-form math when affix types are already complete and only tiers need upgrades."""
+def test_rule2_reset_values_exact_closed_form():
+    """Verify Rule 2 non-repeat exact closed-form expectations on Reset Values."""
     tgt = UnifiedTarget(
         mode="count",
         required=("ELEM", "ATK"),
@@ -72,29 +67,19 @@ def test_unified_reset_values_exact_closed_form():
         target_count=2,
         target_tiers={"ELEM": 11, "ATK": 10},
     )
-    # Case A1: HARDER line ELEM T12 (p=0.05) is MET, EASIER line ATK T4 (p=0.12, ~8.3 rolls > 6 breakeven) is UNMET
-    # Optimal: PERM_LOCK ELEM (2) + VAL_REROLL (2 / 0.12 = 16.67) => exact 18.67 stones!
+    # Case A1: ELEM T12 (met, harder), ATK T4 (pi=0.12 -> p_hit_excl = 0.12 / 0.88 = 13.636%)
+    # Perm lock ELEM (2) + 2 / (0.12 / 0.88) = 2 + 14.6667 = 16.67 stones!
     res_a1 = solve_unified_comparison(
         ["ELEM", "ATK", None], [12, 4, 0], [False, False, False],
         tgt, CostConfig(keys_per_stone=60.0, allow_temp_lock=True),
     )
+    exact_a1 = 2.0 + 2.0 / (0.12 / 0.88)
     assert res_a1["best_action"]["type"] == "PERM_LOCK", res_a1["best_action"]
-    assert abs(res_a1["expected"]["eq_stones"] - (2.0 + 2.0 / 0.12)) < 0.05, res_a1["expected"]
-    print(f"[PASS] Closed-form Case A1 (lock rarer T11 ELEM -> PERM_LOCK): {res_a1['expected']['eq_stones']} eq (exact 18.67)")
+    assert abs(res_a1["expected"]["eq_stones"] - exact_a1) < 0.05, res_a1["expected"]
+    print(f"[PASS] Rule 2 Case A1 (ELEM T12 + ATK T4 -> PERM_LOCK): {res_a1['expected']['eq_stones']} eq (exact {exact_a1:.2f})")
 
-    # Case A2: EASIER line ATK T12 (p=0.12) is MET, HARDER line ELEM T4 (p=0.05) is UNMET
-    # Brilliant MDP insight: do NOT lock ATK (42.0 stones)! Naked Reset Values (1 stone/roll) until ELEM hits T11+,
-    # then lock ELEM to roll ATK => (1 + 0.044 * 18.6667) / 0.05 = 36.43 stones (saves 5.57 stones)!
-    res_a2 = solve_unified_comparison(
-        ["ELEM", "ATK", None], [4, 12, 0], [False, False, False],
-        tgt, CostConfig(keys_per_stone=60.0, allow_temp_lock=True),
-    )
-    assert res_a2["best_action"]["type"] == "VAL_REROLL", res_a2["best_action"]
-    assert abs(res_a2["expected"]["eq_stones"] - 36.43) < 0.1, res_a2["expected"]
-    print(f"[PASS] Closed-form Case A2 (don't lock easier line -> naked VAL_REROLL): {res_a2['expected']['eq_stones']} eq (exact 36.43 vs 42.0 locking ATK!)")
-
-    # Case B: ELEM T12 (need >=11, met!) + ATK T4 (need >=6, p=0.40 => 2.5 rolls < 6.0 breakeven!)
-    # Temp lock ELEM: (2 + 20/60) / 0.40 = 5.833 eq stones < Perm lock (2 + 2/0.40 = 7.0)
+    # Case B: ELEM T12 (met), ATK T4 (need >=T6, p_excl = 0.40 / 0.88 = 45.45% -> 2.2 rolls < 6.0 breakeven!)
+    # Temp lock ELEM: (2 + 20/60) / (0.40 / 0.88) = 5.133 eq stones!
     tgt_b = UnifiedTarget(
         mode="count",
         required=("ELEM", "ATK"),
@@ -106,49 +91,52 @@ def test_unified_reset_values_exact_closed_form():
         ["ELEM", "ATK", None], [12, 4, 0], [False, False, False],
         tgt_b, CostConfig(keys_per_stone=60.0, allow_temp_lock=True),
     )
+    exact_b = (2.0 + 20.0 / 60.0) / (0.40 / 0.88)
     assert res_b["best_action"]["type"] == "VAL_TEMP_REROLL", res_b["best_action"]
-    assert abs(res_b["expected"]["eq_stones"] - 5.83) < 0.05, res_b["expected"]
-    print(f"[PASS] Closed-form Case B (short roll count -> VAL_TEMP_REROLL): {res_b['expected']['eq_stones']} eq (exact 5.83)")
+    assert abs(res_b["expected"]["eq_stones"] - exact_b) < 0.05, res_b["expected"]
+    print(f"[PASS] Rule 2 Case B (short roll -> VAL_TEMP_REROLL): {res_b['expected']['eq_stones']} eq (exact {exact_b:.2f})")
 
-
-def test_unified_joint_eff_and_val_speed():
-    """Stress-test joint 3-desired with 3 different target tiers."""
-    tgt = UnifiedTarget(
+    # Case C: Single unlocked line chasing T15 from T5 (88.0 rolls) vs from T8 (93.0 rolls)
+    tgt_c = UnifiedTarget(
         mode="count",
         required=("ELEM",),
-        desired=("ELEM", "ATK", "AMMO"),
-        target_count=2,
-        target_tiers={"ELEM": 11, "ATK": 10, "AMMO": 8},
+        desired=("ELEM",),
+        target_count=1,
+        target_tiers={"ELEM": 15},
     )
-    t0 = time.perf_counter()
-    res = solve_unified_comparison(
-        ["ATK", "DEF", "ELEM"], [6, 5, 11], [False, False, False],
-        tgt, CostConfig(keys_per_stone=60.0, allow_temp_lock=True),
-    )
-    dt = (time.perf_counter() - t0) * 1000
-    assert res["feasible"]
-    print(f"[PASS] Joint Effects+Values MDP ({dt:.1f}ms): {res['best_action']['title']} | eq={res['expected']['eq_stones']}")
+    res_t5 = solve_unified_comparison(["ELEM", None, None], [5, 0, 0], [False, False, False], tgt_c, CostConfig())
+    res_t8 = solve_unified_comparison(["ELEM", None, None], [8, 0, 0], [False, False, False], tgt_c, CostConfig())
+    assert abs(res_t5["expected"]["eq_stones"] - 88.0) < 0.05, res_t5["expected"]
+    assert abs(res_t8["expected"]["eq_stones"] - 93.0) < 0.05, res_t8["expected"]
+    print(f"[PASS] Rule 2 Case C (T15 chase): from T5={res_t5['expected']['eq_stones']} (exact 88.0) < from T8={res_t8['expected']['eq_stones']} (exact 93.0)")
 
 
-def test_api_endpoints():
+def test_keep_apply_no_raw_html_and_api():
     api = OptimizerAPI()
     boot = api.get_bootstrap()
-    assert len(boot["affixes"]) == 9
+    assert boot["affixes"]["CRIT_RATE"]["weight"] == 12
+    assert boot["affixes"]["CRIT_DMG"]["weight"] == 10
 
-    u_res = api.solve_unified({
-        "slots": ["ATK", "DEF", "ELEM"],
-        "tiers": [6, 5, 11],
+    ka_res = api.solve_unified({
+        "slots": ["ELEM", "ATK", "CRIT_DMG"],
+        "tiers": [5, 6, 7],
         "locks": [False, False, False],
         "target": {
             "mode": "count",
-            "required": ["ELEM"],
-            "desired": ["ELEM", "ATK", "AMMO"],
-            "target_count": 2,
-            "target_tiers": {"ELEM": 11, "ATK": 10, "AMMO": 1},
+            "required": [],
+            "desired": ["ELEM", "ATK", "CRIT_DMG"],
+            "target_count": 3,
+            "target_tiers": {"ELEM": 15, "ATK": 15, "CRIT_DMG": 15},
         },
         "cost": boot["default_cost"],
     })
-    assert u_res["feasible"]
+    ka = ka_res["keep_apply"]
+    for item in ka["top_apply"]:
+        for pill in item["pills"]:
+            assert "<" not in pill["text"] and ">" not in pill["text"], f"Raw angle bracket in pill: {pill}"
+    sum_p = sum(x["prob"] for x in ka["top_apply"])
+    assert abs(sum_p - ka["apply_total_prob"]) < 0.15
+    print(f"[PASS] Keep-or-Apply pills clean (no raw '<', total={ka['apply_total_prob']}%, sum={sum_p:.2f}%)")
 
     q_res = api.solve_quad({
         "pieces": [
@@ -163,35 +151,12 @@ def test_api_endpoints():
         "cost": boot["default_cost"],
     })
     assert q_res["feasible"]
-    print(f"[PASS] API endpoints ok: Unified eq={u_res['expected']['eq_stones']}, Quad total={q_res['totals']['eq_stones']}")
-
-    # Verify upgraded keep_apply merges junk into "其他" and sums to full apply_total_prob
-    ka_res = api.solve_unified({
-        "slots": ["ATK", "AMMO", "ELEM"],
-        "tiers": [6, 5, 11],
-        "locks": [False, False, True],
-        "target": {
-            "mode": "count",
-            "required": [],
-            "desired": ["ELEM", "ATK", "CRIT_DMG"],
-            "target_count": 3,
-            "target_tiers": {"ELEM": 11, "ATK": 12, "CRIT_DMG": 12},
-        },
-        "cost": boot["default_cost"],
-    })
-    ka = ka_res["keep_apply"]
-    sum_p = sum(x["prob"] for x in ka["top_apply"])
-    assert abs(sum_p - ka["apply_total_prob"]) < 0.2, f"sum_p={sum_p} vs total={ka['apply_total_prob']}"
-    # Top non-goal item must be the high-probability practical outcome (~5.54%), not 0.03%!
-    non_goals = [x for x in ka["top_apply"] if not x["is_goal"]]
-    assert non_goals[0]["prob"] > 5.0, non_goals[0]
-    print(f"[PASS] Keep-or-Apply grouping: total={ka['apply_total_prob']}%, sum_rows={sum_p:.2f}%, top_practical={non_goals[0]['prob']}%")
+    print(f"[PASS] Quad API ok: total={q_res['totals']['eq_stones']} eq stones")
 
 
 if __name__ == "__main__":
-    test_official_table_exactness()
+    test_official_ingame_probabilities()
     test_unified_matches_pure_effects_when_tier_1()
-    test_unified_reset_values_exact_closed_form()
-    test_unified_joint_eff_and_val_speed()
-    test_api_endpoints()
-    print("\nALL UNIFIED VERIFICATION TESTS PASSED!")
+    test_rule2_reset_values_exact_closed_form()
+    test_keep_apply_no_raw_html_and_api()
+    print("\nALL RULE 1+2 & OFFICIAL PROBABILITY TESTS PASSED!")

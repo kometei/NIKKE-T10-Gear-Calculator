@@ -1,11 +1,15 @@
 """Official NIKKE T10 Overload Gear constants, probabilities, value tables, and presets.
 
-Verified directly against the official NIKKE T10 probability & tier value table:
+Verified directly against the official in-game NIKKE probability notice:
 - Slot appearance probabilities: Slot 1 = 100%, Slot 2 = 50%, Slot 3 = 30%
 - Tier probabilities: T1-T5 = 12% each (60%), T6-T10 = 7% each (35%), T11-T15 = 1% each (5%)
 - Affix base weights:
-    10% group (40% total): CRIT_RATE, DEF, ATK, ELEM
-    12% group (60% total): CSPD, HIT, CHG_DMG, CRIT_DMG, AMMO
+    10% group (40% total): ELEM, ATK, CRIT_DMG, DEF
+    12% group (60% total): HIT, AMMO, CHG_DMG, CSPD, CRIT_RATE
+- Non-repeat rule:
+    1. Reset Values: unlocked slot cannot roll its existing tier (renormalized over remaining 14 tiers).
+    2. Change Effects: roll affix first, then tier; if an unlocked slot rolls the exact same affix at the
+       same position, its tier cannot equal the existing tier at that position.
 """
 
 from __future__ import annotations
@@ -95,7 +99,7 @@ AFFIXES: Dict[str, dict] = {
         "code": "CRIT_RATE",
         "name": "暴击率",
         "short": "暴击",
-        "weight": 10,
+        "weight": 12,
         "values": [
             2.30, 2.64, 2.98, 3.32, 3.66,
             4.00, 4.35, 4.69, 5.03, 5.37,
@@ -106,11 +110,11 @@ AFFIXES: Dict[str, dict] = {
         "code": "CRIT_DMG",
         "name": "暴击伤害",
         "short": "爆伤",
-        "weight": 12,
+        "weight": 10,
         "values": [
             6.64, 7.62, 8.60, 9.58, 10.56,
             11.54, 12.52, 13.50, 14.48, 15.46,
-            16.44, 17.42, 18.40, 19.38, 20.39,
+            16.44, 17.42, 18.40, 19.38, 20.36,
         ],
     },
     "DEF": {
@@ -209,6 +213,43 @@ def tier_hit_prob(min_tier: int) -> float:
     """Cumulative probability of rolling tier >= min_tier on a fresh 1-15 roll."""
     t = max(1, min(15, int(min_tier)))
     return sum(TIER_PROBS[t - 1:])
+
+
+def tier_hit_prob_excluding(min_tier: int, cur_tier: int) -> float:
+    """Exact probability of rolling tier >= min_tier given new tier != cur_tier (Rule 2)."""
+    mt = max(1, min(15, int(min_tier)))
+    ct = max(1, min(15, int(cur_tier)))
+    rem_mass = 1.0 - TIER_PROBS[ct - 1]
+    if rem_mass <= 1e-12:
+        return 0.0
+    hit_mass = sum(TIER_PROBS[t - 1] for t in range(mt, 16) if t != ct)
+    return hit_mass / rem_mass
+
+
+def expected_hit_prob_from_low(min_tier: int) -> float:
+    """Conditional expected Reset-Values hit prob for an unlocked LOW line (tier < min_tier)."""
+    mt = max(1, min(15, int(min_tier)))
+    if mt <= 1:
+        return 1.0
+    low_mass = sum(TIER_PROBS[: mt - 1])
+    if low_mass <= 1e-12:
+        return 1.0
+    return sum(
+        (TIER_PROBS[t - 1] / low_mass) * tier_hit_prob_excluding(mt, t)
+        for t in range(1, mt)
+    )
+
+
+def expected_hit_prob_from_high(min_tier: int) -> float:
+    """Conditional expected Reset-Values stay-HIGH prob for an unlocked HIGH line (tier >= min_tier)."""
+    mt = max(1, min(15, int(min_tier)))
+    high_mass = sum(TIER_PROBS[mt - 1:])
+    if high_mass <= 1e-12:
+        return 0.0
+    return sum(
+        (TIER_PROBS[t - 1] / high_mass) * tier_hit_prob_excluding(mt, t)
+        for t in range(mt, 16)
+    )
 
 
 CHARACTER_PRESETS: List[dict] = [

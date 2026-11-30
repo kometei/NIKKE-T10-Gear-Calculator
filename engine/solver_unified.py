@@ -26,8 +26,11 @@ from .constants import (
     SLOT_PROBS,
     CostConfig,
     affix_value,
+    expected_hit_prob_from_high,
+    expected_hit_prob_from_low,
     tier_color,
     tier_hit_prob,
+    tier_hit_prob_excluding,
 )
 
 EMPTY_SYM = 0  # Symbol 0 = empty slot
@@ -45,7 +48,9 @@ class UnifiedAffixClass:
     is_forbidden: bool
     score_weight: float
     target_tier: int     # 1..15 (1 means any tier is automatically HIGH)
-    p_hit: float         # P(tier >= target_tier) on random 1-15 roll
+    p_hit: float         # P(tier >= target_tier) on fresh Change Effects roll
+    p_val_from_low: float   # Conditional Reset Values hit prob from LOW (Rule 2 non-repeat)
+    p_val_from_high: float  # Conditional Reset Values stay-HIGH prob from HIGH (Rule 2 non-repeat)
     overload_high: bool  # Whether initial T11 satisfies >= target_tier
     sym_high: int        # Symbol ID for (cls_id, HIGH)
     sym_low: int         # Symbol ID for (cls_id, LOW), or 0 if target_tier == 1
@@ -132,6 +137,8 @@ def _build_unified_classes(
             score_weight=sw,
             target_tier=t_min,
             p_hit=tier_hit_prob(t_min),
+            p_val_from_low=expected_hit_prob_from_low(t_min),
+            p_val_from_high=expected_hit_prob_from_high(t_min),
             overload_high=(11 >= t_min),
             sym_high=sym_high,
             sym_low=sym_low,
@@ -268,9 +275,13 @@ class UnifiedMDPSolver:
                 self.is_goal.append(goal)
 
     def _compute_eff_dist(
-        self, locked_sig: Tuple[int, int, int], is_initial_overload: bool = False
+        self,
+        locked_sig: Tuple[int, int, int],
+        is_initial_overload: bool = False,
+        cur_slots: Optional[Sequence[Optional[str]]] = None,
+        cur_tiers: Optional[Sequence[int]] = None,
     ) -> List[Tuple[int, float]]:
-        """Exact distribution over resulting cfg_idx on Change Effects (or initial Overload)."""
+        """Exact distribution over resulting cfg_idx on Change Effects (Rule 1 + Rule 2)."""
         base_used: Dict[int, int] = {}
         for sym in locked_sig:
             if sym > 0:
@@ -298,16 +309,18 @@ class UnifiedMDPSolver:
                 recurse(slot_idx + 1, cur, used, prob * (1.0 - p_app))
 
             total_w = 0
-            avail: List[Tuple[UnifiedAffixClass, int]] = []
+            avail: List[Tuple[UnifiedAffixClass, int, int]] = []
             for c in self.classes:
                 rem = c.multiplicity - used.get(c.cls_id, 0)
                 if rem > 0:
                     w = rem * c.base_weight
-                    avail.append((c, w))
+                    avail.append((c, w, rem))
                     total_w += w
 
             if total_w > 0:
-                for c, w in avail:
+                existing_code = cur_slots[slot_idx] if cur_slots else None
+                existing_tier = int(cur_tiers[slot_idx]) if (cur_tiers and cur_tiers[slot_idx]) else 0
+                for c, w, rem in avail:
                     p_cls = prob * p_app * (w / total_w)
                     used[c.cls_id] = used.get(c.cls_id, 0) + 1
                     if c.sym_low == 0:
@@ -317,12 +330,19 @@ class UnifiedMDPSolver:
                         cur[slot_idx] = c.sym_high if c.overload_high else c.sym_low
                         recurse(slot_idx + 1, cur, used, p_cls)
                     else:
+                        # Rule 2: if this slot rolls the exact same affix at the same position,
+                        # its value tier cannot match existing_tier (re-rolls tier over remaining 14)
+                        p_h = c.p_hit
+                        if existing_code and existing_tier > 0 and existing_code in c.codes:
+                            p_same_code = 1.0 / rem
+                            p_excl = tier_hit_prob_excluding(c.target_tier, existing_tier)
+                            p_h = p_same_code * p_excl + (1.0 - p_same_code) * c.p_hit
                         # Branch HIGH
                         cur[slot_idx] = c.sym_high
-                        recurse(slot_idx + 1, cur, used, p_cls * c.p_hit)
+                        recurse(slot_idx + 1, cur, used, p_cls * p_h)
                         # Branch LOW
                         cur[slot_idx] = c.sym_low
-                        recurse(slot_idx + 1, cur, used, p_cls * (1.0 - c.p_hit))
+                        recurse(slot_idx + 1, cur, used, p_cls * (1.0 - p_h))
                     used[c.cls_id] -= 1
 
         recurse(0, [EMPTY_SYM, EMPTY_SYM, EMPTY_SYM], dict(base_used), 1.0)
@@ -355,18 +375,24 @@ class UnifiedMDPSolver:
             self.eff_dists[sig] = self._compute_eff_dist(sig, is_initial_overload=False)
 
     def _reset_values_dist(
-        self, cfg: Tuple[int, int, int], total_lock_mask: int
+        self,
+        cfg: Tuple[int, int, int],
+        total_lock_mask: int,
+        cur_tiers: Optional[Sequence[int]] = None,
     ) -> List[Tuple[int, float]]:
-        """Exact distribution over resulting cfg_idx on Reset Values (重设数值)."""
-        # Only unlocked slots whose class has target_tier > 1 can change between LOW and HIGH
-        var_slots: List[Tuple[int, UnifiedAffixClass]] = []
+        """Exact distribution over resulting cfg_idx on Reset Values (Rule 2 non-repeat)."""
+        var_slots: List[Tuple[int, UnifiedAffixClass, float]] = []
         for i in range(3):
             if (total_lock_mask & (1 << i)) or cfg[i] == EMPTY_SYM:
                 continue
-            cid = self.sym_info[cfg[i]][0]
+            cid, is_high_now = self.sym_info[cfg[i]]
             cls = self.cls_by_id[cid]
             if cls.sym_low != 0:
-                var_slots.append((i, cls))
+                if cur_tiers is not None and cur_tiers[i]:
+                    p_h = tier_hit_prob_excluding(cls.target_tier, int(cur_tiers[i]))
+                else:
+                    p_h = cls.p_val_from_high if is_high_now else cls.p_val_from_low
+                var_slots.append((i, cls, p_h))
 
         if not var_slots:
             return [(self.config_to_idx[cfg], 1.0)]
@@ -376,14 +402,15 @@ class UnifiedMDPSolver:
         for bits in range(1 << n_var):
             cur = list(cfg)
             p = 1.0
-            for bi, (slot_i, cls) in enumerate(var_slots):
+            for bi, (slot_i, cls, p_h) in enumerate(var_slots):
                 if bits & (1 << bi):
                     cur[slot_i] = cls.sym_high
-                    p *= cls.p_hit
+                    p *= p_h
                 else:
                     cur[slot_i] = cls.sym_low
-                    p *= (1.0 - cls.p_hit)
-            out.append((self.config_to_idx[(cur[0], cur[1], cur[2])], p))
+                    p *= (1.0 - p_h)
+            if p > 0.0:
+                out.append((self.config_to_idx[(cur[0], cur[1], cur[2])], p))
         return out
 
     def _locked_sig(self, cfg: Tuple[int, int, int], total_mask: int) -> Tuple[int, int, int]:
@@ -832,6 +859,84 @@ class UnifiedMDPSolver:
             "badge_style": "primary",
         }
 
+    def _eval_exact_from_concrete(
+        self,
+        state_idx: int,
+        act: Tuple[str, int],
+        slots: Sequence[Optional[str]],
+        tiers: Sequence[int],
+    ) -> Tuple[float, float, float, float, Optional[float]]:
+        """Evaluate an action from the user's exact (slots, tiers) using Rule 2 non-repeat probs.
+        Returns (eq_cost, exp_stones, exp_keys, exp_rolls, improve_prob_pct).
+        """
+        at, param = act
+        cfg_idx, pm = self.states[state_idx]
+        cfg = self.configs[cfg_idx]
+
+        if at == "STOP":
+            return 0.0, 0.0, 0.0, 0.0, None
+        if at == "OVERLOAD":
+            return (
+                self.V[state_idx],
+                self.exp_stones[state_idx],
+                self.exp_keys[state_idx],
+                self.exp_rolls[state_idx],
+                None,
+            )
+        if at == "PERM_UNLOCK":
+            nxt = self.state_to_idx[(cfg_idx, pm & ~param)]
+            return self.V[nxt], self.exp_stones[nxt], self.exp_keys[nxt], self.exp_rolls[nxt], None
+        if at == "PERM_LOCK":
+            kp = bin(pm).count("1")
+            nxt_pm = pm | param
+            nxt = self.state_to_idx[(cfg_idx, nxt_pm)]
+            lock_c = self.cost.perm_lock_cost(kp)
+            nxt_act = self.policy[nxt]
+            # Never treat a lock -> immediate unlock cycle as a valid shortcut
+            if nxt_act[0] == "PERM_UNLOCK" and (nxt_pm & ~nxt_act[1]) == pm:
+                return 1e9, 1e9, 0.0, 1e9, None
+            if nxt_act[0] in ("VAL_REROLL", "VAL_TEMP_REROLL", "EFF_REROLL", "EFF_TEMP_REROLL"):
+                ne, ns, nk, nr, _ = self._eval_exact_from_concrete(nxt, nxt_act, slots, tiers)
+                return lock_c + ne, lock_c + ns, nk, nr, None
+            return lock_c + self.V[nxt], lock_c + self.exp_stones[nxt], self.exp_keys[nxt], self.exp_rolls[nxt], None
+
+        kp = bin(pm).count("1")
+        tm = param if at in ("EFF_TEMP_REROLL", "VAL_TEMP_REROLL") else 0
+        kt = bin(tm).count("1")
+        eq_c, roll_s, roll_k = self.cost.roll_eq_cost(kp, kt)
+        total_mask = pm | tm
+
+        if at in ("EFF_REROLL", "EFF_TEMP_REROLL"):
+            dist = self._compute_eff_dist(
+                self._locked_sig(cfg, total_mask),
+                is_initial_overload=False,
+                cur_slots=slots,
+                cur_tiers=tiers,
+            )
+        else:
+            dist = self._reset_values_dist(cfg, total_mask, cur_tiers=tiers)
+
+        v_self = self.V[state_idx]
+        p_b = wv = ws = wk = wr = 0.0
+        for nc, p in dist:
+            nxt = self.state_to_idx[(nc, pm)]
+            vn = self.V[nxt]
+            if vn < v_self - 1e-10:
+                p_b += p
+                wv += p * vn
+                ws += p * self.exp_stones[nxt]
+                wk += p * self.exp_keys[nxt]
+                wr += p * self.exp_rolls[nxt]
+        if p_b <= 1e-15:
+            return 1e9, 1e9, 0.0, 1e9, 0.0
+        return (
+            (eq_c + wv) / p_b,
+            (roll_s + ws) / p_b,
+            (roll_k + wk) / p_b,
+            (1.0 + wr) / p_b,
+            round(p_b * 100, 2),
+        )
+
     def analyze_state(
         self,
         slots: Sequence[Optional[str]],
@@ -840,8 +945,6 @@ class UnifiedMDPSolver:
         available_keys: Optional[int] = None,
     ) -> dict:
         state_idx = self.encode_gear(slots, tiers, locks)
-        cfg_idx, pm = self.states[state_idx]
-        cfg = self.configs[cfg_idx]
 
         if math.isinf(self.V[state_idx]):
             return {
@@ -849,45 +952,34 @@ class UnifiedMDPSolver:
                 "error": "当前目标配置无法达成（请检查必选词条是否超过 3 条，或与避雷词条冲突）。",
             }
 
-        best_act = self.policy[state_idx]
-        best_v = self.V[state_idx]
-
-        # Rank all legal actions
+        # Rank all legal actions using exact current-tier Rule 2 probabilities
         legal = self._legal_actions(state_idx)
-        action_rows = []
+        evaluated = []
         for act in legal:
-            q = self._eval_action(state_idx, act, self.V)
+            q, es, ek, er, imp_p = self._eval_exact_from_concrete(state_idx, act, slots, tiers)
             if q >= 1e8:
                 continue
-            fmt = self.format_action(act, slots, tiers, locks)
-            improve_p = None
-            if act[0] in ("EFF_REROLL", "EFF_TEMP_REROLL", "VAL_REROLL", "VAL_TEMP_REROLL"):
-                tm = act[1] if act[0] in ("EFF_TEMP_REROLL", "VAL_TEMP_REROLL") else 0
-                if act[0] in ("EFF_REROLL", "EFF_TEMP_REROLL"):
-                    dist = self.eff_dists[self._locked_sig(cfg, pm | tm)]
-                else:
-                    dist = self._reset_values_dist(cfg, pm | tm)
-                p_b = sum(
-                    p for nc, p in dist
-                    if self.V[self.state_to_idx[(nc, pm)]] < self.V[state_idx] - 1e-10
-                )
-                improve_p = round(p_b * 100, 2)
+            evaluated.append((q, es, ek, er, imp_p, act))
 
+        evaluated.sort(key=lambda x: x[0])
+        best_v, best_s, best_k, best_r, _, best_act = evaluated[0]
+
+        action_rows = []
+        for q, es, ek, er, imp_p, act in evaluated:
+            fmt = self.format_action(act, slots, tiers, locks)
             action_rows.append({
                 **fmt,
                 "eq_cost": round(q, 2),
                 "delta": round(q - best_v, 2),
-                "improve_prob": improve_p,
+                "improve_prob": imp_p,
                 "is_best": (act == best_act),
             })
-
-        action_rows.sort(key=lambda r: (r["eq_cost"], 0 if r["is_best"] else 1))
 
         # Permanent Lock vs Temporary Lock verdict
         lock_verdict = self._build_lock_verdict(state_idx, slots, tiers, locks, available_keys)
 
-        # Keep vs Apply guide
-        keep_apply = self._build_keep_apply_guide(state_idx, best_act)
+        # Keep vs Apply guide (with exact current-tier Rule 2 probabilities)
+        keep_apply = self._build_keep_apply_guide(state_idx, best_act, slots, tiers)
 
         # Current slot status summary
         slot_summary = []
@@ -898,6 +990,7 @@ class UnifiedMDPSolver:
                 continue
             t = max(1, min(15, int(tiers[i]) if tiers[i] else 11))
             cls = self.code_to_cls[code]
+            excl_p = tier_hit_prob_excluding(cls.target_tier, t) if cls.target_tier > 1 else 1.0
             slot_summary.append({
                 "slot": i + 1,
                 "empty": False,
@@ -909,7 +1002,8 @@ class UnifiedMDPSolver:
                 "value_pct": affix_value(code, t),
                 "target_tier": cls.target_tier,
                 "target_pct": affix_value(code, cls.target_tier),
-                "hit_prob": round(cls.p_hit * 100, 1),
+                "hit_prob": round(excl_p * 100, 2),
+                "base_hit_prob": round(cls.p_hit * 100, 1),
                 "is_desired": cls.is_desired,
                 "is_required": cls.is_required,
                 "is_forbidden": cls.is_forbidden,
@@ -924,9 +1018,9 @@ class UnifiedMDPSolver:
             "best_action": self.format_action(best_act, slots, tiers, locks),
             "expected": {
                 "eq_stones": round(best_v, 2),
-                "stones": round(self.exp_stones[state_idx], 2),
-                "keys": round(self.exp_keys[state_idx], 1),
-                "rolls": round(self.exp_rolls[state_idx], 2),
+                "stones": round(best_s, 2),
+                "keys": round(best_k, 1),
+                "rolls": round(best_r, 2),
             },
             "actions": action_rows,
             "lock_verdict": lock_verdict,
@@ -957,10 +1051,10 @@ class UnifiedMDPSolver:
                 "detail": "最多同时锁定 2 条；可直接洗剩下 1 条，或按最优建议先解锁低价值词条。",
             }
 
-        # Best free roll (either Change Effects or Reset Values)
-        q_free_eff = self._eval_action(state_idx, ("EFF_REROLL", 0), self.V)
+        # Best free roll (either Change Effects or Reset Values) using exact Rule 2 probs
+        q_free_eff = self._eval_exact_from_concrete(state_idx, ("EFF_REROLL", 0), slots, tiers)[0]
         q_free_val = (
-            self._eval_action(state_idx, ("VAL_REROLL", 0), self.V)
+            self._eval_exact_from_concrete(state_idx, ("VAL_REROLL", 0), slots, tiers)[0]
             if self._can_improve_via_reset_values(cfg, pm)
             else math.inf
         )
@@ -994,15 +1088,21 @@ class UnifiedMDPSolver:
                 if add_cnt == 1
                 else self.cost.perm_lock_1_stones + self.cost.perm_lock_2_stones
             )
-            q_perm = upfront + self.V[nxt_idx]
+            if add_cnt == 1:
+                q_perm, _, _, exp_rolls_after, _ = self._eval_exact_from_concrete(
+                    state_idx, ("PERM_LOCK", lmask), slots, tiers
+                )
+            else:
+                q_perm = upfront + self.V[nxt_idx]
+                exp_rolls_after = self.exp_rolls[nxt_idx]
 
-            # Best temporary lock roll (Change Effects or Reset Values)
+            # Best temporary lock roll (Change Effects or Reset Values) using exact Rule 2 probs
             q_temp = math.inf
             temp_op = "变更效果"
             if self.cost.allow_temp_lock and self.cost.keys_per_stone > 0:
-                qe = self._eval_action(state_idx, ("EFF_TEMP_REROLL", lmask), self.V)
+                qe = self._eval_exact_from_concrete(state_idx, ("EFF_TEMP_REROLL", lmask), slots, tiers)[0]
                 qv = (
-                    self._eval_action(state_idx, ("VAL_TEMP_REROLL", lmask), self.V)
+                    self._eval_exact_from_concrete(state_idx, ("VAL_TEMP_REROLL", lmask), slots, tiers)[0]
                     if self._can_improve_via_reset_values(cfg, nxt_pm)
                     else math.inf
                 )
@@ -1020,7 +1120,6 @@ class UnifiedMDPSolver:
                 if (self.cost.temp_lock_adds_roll_stone and key_eq > 1e-9)
                 else math.inf
             )
-            exp_rolls_after = self.exp_rolls[nxt_idx]
 
             candidates.append({
                 "slot": slot_short,
@@ -1091,7 +1190,11 @@ class UnifiedMDPSolver:
         }
 
     def _build_keep_apply_guide(
-        self, state_idx: int, best_act: Tuple[str, int]
+        self,
+        state_idx: int,
+        best_act: Tuple[str, int],
+        slots: Sequence[Optional[str]],
+        tiers: Sequence[int],
     ) -> Optional[dict]:
         cfg_idx, pm = self.states[state_idx]
         cfg = self.configs[cfg_idx]
@@ -1105,7 +1208,6 @@ class UnifiedMDPSolver:
         if at == "PERM_LOCK":
             eff_pm = pm | param
             eff_state = self.state_to_idx[(cfg_idx, eff_pm)]
-            # Inspect whatever action the optimal policy takes right after locking
             nxt_act = self.policy[eff_state]
             if nxt_act[0] in ("VAL_REROLL", "VAL_TEMP_REROLL"):
                 op_mode = "VAL"
@@ -1129,16 +1231,18 @@ class UnifiedMDPSolver:
             return None
 
         if op_mode == "EFF":
-            dist = self.eff_dists[self._locked_sig(cfg, eff_pm | eff_tm)]
+            dist = self._compute_eff_dist(
+                self._locked_sig(cfg, eff_pm | eff_tm),
+                is_initial_overload=False,
+                cur_slots=slots,
+                cur_tiers=tiers,
+            )
         else:
-            dist = self._reset_values_dist(cfg, eff_pm | eff_tm)
+            dist = self._reset_values_dist(cfg, eff_pm | eff_tm, cur_tiers=tiers)
 
         v_ref = self.V[eff_state]
 
-        # Build concise, human-friendly slot pills and merge identical (signature, new_v) rows
-        # so 无效(10%) and 无效(12%) automatically merge into a single "其他" row!
         goal_prob = 0.0
-        goal_count = 0
         merged_non_goal: Dict[tuple, dict] = {}
         merged_goal: Dict[tuple, dict] = {}
         p_apply = 0.0
@@ -1173,7 +1277,7 @@ class UnifiedMDPSolver:
                                     pills.append({"slot": slot_i + 1, "text": lbl, "style": "ok"})
                                     sig_parts.append(f"H:{cid}")
                                 else:
-                                    lbl = f"{short} <T{cls.target_tier}"
+                                    lbl = f"{short} 未达T{cls.target_tier}"
                                     pills.append({"slot": slot_i + 1, "text": lbl, "style": "low"})
                                     sig_parts.append(f"L:{cid}")
                             else:
@@ -1197,10 +1301,8 @@ class UnifiedMDPSolver:
 
                 if is_g:
                     goal_prob += p
-                    goal_count += 1
 
         apply_items = []
-        # If there are 1-3 distinct goal combinations, show them directly; if more, consolidate into one crisp goal row
         goal_rows = sorted(merged_goal.values(), key=lambda x: -x["prob_raw"])
         if len(goal_rows) <= 3:
             for item in goal_rows:
@@ -1222,7 +1324,6 @@ class UnifiedMDPSolver:
                 "is_goal": True,
             })
 
-        # Sort practical non-goal improvements by PROBABILITY DESCENDING so high-frequency outcomes come first!
         non_goal_rows = sorted(
             merged_non_goal.values(), key=lambda x: (-x["prob_raw"], x["new_v"])
         )
@@ -1252,7 +1353,7 @@ def solve_unified_comparison(
     cost: CostConfig,
     available_keys: Optional[int] = None,
 ) -> dict:
-    """Solve unified Effects+Values MDP with Custom Locks enabled vs Pure Blue Stones vs No-Lock."""
+    """Solve unified Effects+Values MDP with Custom Locks enabled vs Pure Blue Stones."""
     solver_full = UnifiedMDPSolver(target, cost)
     res_full = solver_full.analyze_state(slots, tiers, locks, available_keys=available_keys)
     if not res_full.get("feasible"):
@@ -1268,28 +1369,12 @@ def solve_unified_comparison(
     solver_stone = UnifiedMDPSolver(target, stone_cost)
     res_stone = solver_stone.analyze_state(slots, tiers, locks)
 
-    no_lock_cost = CostConfig(
-        perm_lock_1_stones=1e7,
-        perm_lock_2_stones=1e7,
-        allow_temp_lock=False,
-    )
-    solver_free = UnifiedMDPSolver(target, no_lock_cost)
-    free_idx = solver_free.encode_gear(slots, tiers, [False, False, False])
-    free_v = solver_free.V[free_idx]
-    free_stones = round(free_v, 2) if free_v < 1e7 else None
-
     res_full["comparison"] = {
         "with_temp_lock": res_full["expected"],
         "stone_only": res_stone["expected"],
         "stone_only_action": res_stone["best_action"],
-        "no_lock_stones": free_stones,
         "temp_lock_saving_eq": round(
             res_stone["expected"]["eq_stones"] - res_full["expected"]["eq_stones"], 2
-        ),
-        "vs_no_lock_saving": (
-            round(free_stones - res_full["expected"]["eq_stones"], 2)
-            if free_stones is not None
-            else None
         ),
     }
     return res_full

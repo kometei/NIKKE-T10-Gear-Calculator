@@ -124,6 +124,14 @@ function debounce(fn, ms = 120) {
 }
 
 // ---------------- Helpers ----------------
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function affixPct(code, tier) {
   if (!code || !BOOT.affixes[code] || tier < 1 || tier > 15) return "-";
   return BOOT.affixes[code].values[tier - 1].toFixed(2) + "%";
@@ -581,43 +589,36 @@ function renderSingleResult(res) {
   const ba = res.best_action;
   const ex = res.expected;
   const cmp = res.comparison;
-  const saveVsNoLock = cmp && cmp.vs_no_lock_saving !== null && cmp.vs_no_lock_saving > 0
-    ? cmp.vs_no_lock_saving
-    : null;
 
-  // 1. Hero Card: 下一步操作
+  // 1. Hero Card: 下一步操作 (clean 4 KPIs, no redundant no-lock diff)
   let html = `
     <div class="hero-card chamfer ${ba.badge_style}">
       <div class="hero-top-row">
         <span class="next-step-tag"><i class="next-step-dot"></i>NEXT ACTION · 下一步操作</span>
-        <span class="badge ${ba.badge_style}">${ba.badge}</span>
+        <span class="badge ${ba.badge_style}">${escapeHtml(ba.badge)}</span>
       </div>
-      <div class="hero-title">${ba.title}</div>
-      <div class="hero-sub">${ba.subtitle}</div>
+      <div class="hero-title">${escapeHtml(ba.title)}</div>
+      <div class="hero-sub">${escapeHtml(ba.subtitle)}</div>
       <div class="kpi-grid">
         <div class="kpi-box kpi-tac"><span>等效总蓝石头</span><strong>${ex.eq_stones}</strong></div>
         <div class="kpi-box kpi-mod"><span>实耗蓝石头</span><strong>${ex.stones}</strong></div>
         <div class="kpi-box kpi-key"><span>实耗自订密钥</span><strong>${ex.keys}</strong></div>
-        ${
-          saveVsNoLock !== null
-            ? `<div class="kpi-box kpi-save"><span>对比全程裸洗省</span><strong>-${saveVsNoLock} 石</strong></div>`
-            : `<div class="kpi-box"><span>期望洗练次数</span><strong>${ex.rolls} 次</strong></div>`
-        }
+        <div class="kpi-box"><span>期望洗练次数</span><strong>${ex.rolls} 次</strong></div>
       </div>
     </div>
   `;
 
-  // 2. 应用变更 或 维持不变 (with Inline SVG Ring Chart)
+  // 2. 应用变更 或 维持不变 (with Inline SVG Ring Chart + properly escaped pills)
   if (res.keep_apply && !res.is_goal) {
     const ka = res.keep_apply;
     const itemsHtml = ka.top_apply
       .map((it) => {
         const leftContent = it.summary
-          ? `<span>🏆 <b>${it.summary}</b></span>`
-          : `<div class="ka-pills">${it.is_goal ? `<span>🏆</span>` : ""}${it.pills
+          ? `<span class="ka-summary">🏆 <b>${escapeHtml(it.summary)}</b></span>`
+          : `<div class="ka-pills">${it.is_goal ? `<span class="ka-trophy">🏆</span>` : ""}${it.pills
               .map(
                 (p) =>
-                  `<span class="slot-pill ${p.style}"><span class="sp-idx">${p.slot}:</span>${p.text}</span>`
+                  `<span class="slot-pill ${p.style}"><span class="sp-idx">${p.slot}:</span>${escapeHtml(p.text)}</span>`
               )
               .join("")}</div>`;
         return `
@@ -666,7 +667,7 @@ function renderSingleResult(res) {
         ? "—"
         : s.target_tier === 1
         ? "不限等级"
-        : `≥T${s.target_tier} (${s.target_pct}%) · 单抽 ${s.hit_prob}%`;
+        : `≥T${s.target_tier} (${s.target_pct}%) · 重设 ${s.hit_prob}%`;
 
       return `
         <tr>
