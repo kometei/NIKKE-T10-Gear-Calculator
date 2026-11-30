@@ -96,7 +96,10 @@ def test_rule2_reset_values_exact_closed_form():
     assert abs(res_b["expected"]["eq_stones"] - exact_b) < 0.05, res_b["expected"]
     print(f"[PASS] Rule 2 Case B (short roll -> VAL_TEMP_REROLL): {res_b['expected']['eq_stones']} eq (exact {exact_b:.2f})")
 
-    # Case C: Single unlocked line chasing T15 from T5 (88.0 rolls) vs from T8 (93.0 rolls)
+    # Case C: Single unlocked line chasing T15 under exact 3-weight-bucket MDP (Rule 2 downgrade optimal!)
+    # From T5: 0.88 / 0.01 = 88.00 exact
+    # From T8: (1 + (60/93)*88) / (61/93) = 5373/61 = 88.081967...
+    # From T11: (1 + (60/99)*88 + (35/99)*(5373/61)) / (96/99) = 88.14446...
     tgt_c = UnifiedTarget(
         mode="count",
         required=("ELEM",),
@@ -106,9 +109,61 @@ def test_rule2_reset_values_exact_closed_form():
     )
     res_t5 = solve_unified_comparison(["ELEM", None, None], [5, 0, 0], [False, False, False], tgt_c, CostConfig())
     res_t8 = solve_unified_comparison(["ELEM", None, None], [8, 0, 0], [False, False, False], tgt_c, CostConfig())
-    assert abs(res_t5["expected"]["eq_stones"] - 88.0) < 0.05, res_t5["expected"]
-    assert abs(res_t8["expected"]["eq_stones"] - 93.0) < 0.05, res_t8["expected"]
-    print(f"[PASS] Rule 2 Case C (T15 chase): from T5={res_t5['expected']['eq_stones']} (exact 88.0) < from T8={res_t8['expected']['eq_stones']} (exact 93.0)")
+    res_t11 = solve_unified_comparison(["ELEM", None, None], [11, 0, 0], [False, False, False], tgt_c, CostConfig())
+    exact_t8 = 5373.0 / 61.0
+    exact_t11 = (1.0 + (60.0 / 99.0) * 88.0 + (35.0 / 99.0) * exact_t8) / (96.0 / 99.0)
+    assert abs(res_t5["expected"]["eq_stones"] - 88.0) < 0.02, res_t5["expected"]
+    assert abs(res_t8["expected"]["eq_stones"] - exact_t8) < 0.02, res_t8["expected"]
+    assert abs(res_t11["expected"]["eq_stones"] - exact_t11) < 0.02, res_t11["expected"]
+    print(
+        f"[PASS] Rule 2 Case C (exact 3-bucket T15 chase): "
+        f"T5={res_t5['expected']['eq_stones']} (88.00) < T8={res_t8['expected']['eq_stones']} ({exact_t8:.2f}) < T11={res_t11['expected']['eq_stones']} ({exact_t11:.2f})"
+    )
+
+
+def test_extreme_double_locked_t15_t11_no_unlock_arbitrage():
+    """Regression test for user's screenshot: ELEM T15(L) + ATK T15(L) + AMMO T11 chasing 3x T15.
+
+    Must recommend VAL_REROLL (NOT PERM_UNLOCK!), give exact 3 * exact_t11 = 264.43 stones,
+    and surface Rule-2 intentional downgrade to T1-5 (60.61%) in Keep-or-Apply guide.
+    """
+    tgt = UnifiedTarget(
+        mode="count",
+        required=(),
+        desired=("ELEM", "ATK", "AMMO"),
+        target_count=3,
+        target_tiers={"ELEM": 15, "ATK": 15, "AMMO": 15},
+    )
+    cost = CostConfig(allow_temp_lock=False)
+    res = solve_unified_comparison(
+        ["ELEM", "ATK", "AMMO"], [15, 15, 11], [True, True, False], tgt, cost
+    )
+    exact_t8 = 5373.0 / 61.0
+    exact_t11 = (1.0 + (60.0 / 99.0) * 88.0 + (35.0 / 99.0) * exact_t8) / (96.0 / 99.0)
+    exact_v = 3.0 * exact_t11
+
+    assert res["best_action"]["type"] == "VAL_REROLL", f"Wrong action: {res['best_action']}"
+    assert abs(res["expected"]["eq_stones"] - exact_v) < 0.02, res["expected"]
+    assert all(a["type"] != "PERM_UNLOCK" for a in res["actions"]), res["actions"]
+
+    ka = res["keep_apply"]
+    assert abs(ka["apply_total_prob"] - 96.97) < 0.05, ka
+    downgrade_pills = [
+        p for row in ka["top_apply"] for p in row["pills"] if p["style"] == "downgrade"
+    ]
+    assert len(downgrade_pills) >= 1, f"Expected downgrade pill in guide: {ka}"
+
+    # After downgrading AMMO to T5: exact 264.00 stones, only T15 (1.14%) is applied
+    res_t5 = solve_unified_comparison(
+        ["ELEM", "ATK", "AMMO"], [15, 15, 5], [True, True, False], tgt, cost
+    )
+    assert res_t5["best_action"]["type"] == "VAL_REROLL"
+    assert abs(res_t5["expected"]["eq_stones"] - 264.0) < 0.02, res_t5["expected"]
+    assert abs(res_t5["keep_apply"]["apply_total_prob"] - 1.14) < 0.02, res_t5["keep_apply"]
+    print(
+        f"[PASS] Extreme 2xT15(L)+T11 regression: VAL_REROLL {res['expected']['eq_stones']} eq "
+        f"(exact {exact_v:.2f}), downgrade guide active -> after T5: {res_t5['expected']['eq_stones']} eq"
+    )
 
 
 def test_keep_apply_no_raw_html_and_api():
@@ -188,12 +243,12 @@ def test_p1_unlock_to_temp_reroll_guide_regression():
                 for i, sym in enumerate(cfg):
                     if sym == 0:
                         continue
-                    cid, is_h = u_sol.sym_info[sym]
-                    cls = u_sol.cls_by_id[cid]
+                    b = u_sol.sym_info[sym]
+                    cls = u_sol.cls_by_id[b.cls_id]
                     code = next(c for c in cls.codes if c not in used_codes)
                     used_codes.add(code)
                     slots[i] = code
-                    tiers[i] = cls.target_tier if is_h else max(1, cls.target_tier - 1)
+                    tiers[i] = b.min_tier
 
                 guide = u_sol._build_keep_apply_guide(st_idx, act, slots, tiers)
                 assert guide is not None
@@ -250,7 +305,7 @@ def test_p1_unlock_to_temp_reroll_guide_regression():
 
 
 def test_multi_slot_reset_values_joint_probabilities():
-    """Verify 2-slot and 3-slot simultaneous Reset Values probabilities equal exact Rule 2 products."""
+    """Verify 2-slot and 3-slot simultaneous Reset Values probabilities equal exact 3-bucket Rule 2 products."""
     tgt = UnifiedTarget(
         mode="count",
         required=("ELEM", "ATK", "CRIT_DMG"),
@@ -259,6 +314,12 @@ def test_multi_slot_reset_values_joint_probabilities():
         target_tiers={"ELEM": 15, "ATK": 12, "CRIT_DMG": 10},
     )
     sol = UnifiedMDPSolver(tgt, CostConfig())
+
+    # Check V == S + key_to_stone(K) consistency across all finite states
+    for i in range(len(sol.states)):
+        if sol.V[i] < 1e7:
+            eq_check = sol.exp_stones[i] + sol.cost.key_to_stone(sol.exp_keys[i])
+            assert abs(sol.V[i] - eq_check) < 1e-3, f"Metric mismatch at state {i}: V={sol.V[i]} vs {eq_check}"
 
     # 3 unlocked slots at concrete tiers (T5, T8, T12)
     slots = ["ELEM", "ATK", "CRIT_DMG"]
@@ -269,38 +330,45 @@ def test_multi_slot_reset_values_joint_probabilities():
 
     dist3 = sol._reset_values_dist(cfg, total_lock_mask=0, cur_tiers=tiers)
     assert abs(sum(p for _, p in dist3) - 1.0) < 1e-12
-    assert len(dist3) == 8
-
-    p0 = tier_hit_prob_excluding(15, 5)   # 0.01 / 0.88
-    p1 = tier_hit_prob_excluding(12, 8)   # 0.04 / 0.93
-    p2 = tier_hit_prob_excluding(10, 12)  # 0.11 / 0.99
-    dist3_map = {sol.configs[nc]: p for nc, p in dist3}
 
     c0 = sol.code_to_cls["ELEM"]
     c1 = sol.code_to_cls["ATK"]
     c2 = sol.code_to_cls["CRIT_DMG"]
-    for b0, s0, q0 in ((1, c0.sym_high, p0), (0, c0.sym_low, 1.0 - p0)):
-        for b1, s1, q1 in ((1, c1.sym_high, p1), (0, c1.sym_low, 1.0 - p1)):
-            for b2, s2, q2 in ((1, c2.sym_high, p2), (0, c2.sym_low, 1.0 - p2)):
+    t0 = c0.val_trans[c0.tier_to_sym(5)]
+    t1 = c1.val_trans[c1.tier_to_sym(8)]
+    t2 = c2.val_trans[c2.tier_to_sym(12)]
+
+    # Verify aggregated HIGH-tier marginal probabilities match exact Rule 2 exclusion formulas
+    p0_high = sum(p for s, p in t0 if sol.sym_info[s].is_high)
+    p1_high = sum(p for s, p in t1 if sol.sym_info[s].is_high)
+    p2_high = sum(p for s, p in t2 if sol.sym_info[s].is_high)
+    assert abs(p0_high - tier_hit_prob_excluding(15, 5)) < 1e-12
+    assert abs(p1_high - tier_hit_prob_excluding(12, 8)) < 1e-12
+    assert abs(p2_high - tier_hit_prob_excluding(10, 12)) < 1e-12
+
+    dist3_map = {sol.configs[nc]: p for nc, p in dist3}
+    for s0, q0 in t0:
+        for s1, q1 in t1:
+            for s2, q2 in t2:
                 assert abs(dist3_map[(s0, s1, s2)] - q0 * q1 * q2) < 1e-12
 
     # 2 unlocked slots (slot 3 locked)
     dist2 = sol._reset_values_dist(cfg, total_lock_mask=4, cur_tiers=tiers)
     assert abs(sum(p for _, p in dist2) - 1.0) < 1e-12
-    assert len(dist2) == 4
     dist2_map = {sol.configs[nc]: p for nc, p in dist2}
-    for s0, q0 in ((c0.sym_high, p0), (c0.sym_low, 1.0 - p0)):
-        for s1, q1 in ((c1.sym_high, p1), (c1.sym_low, 1.0 - p1)):
+    for s0, q0 in t0:
+        for s1, q1 in t1:
             assert abs(dist2_map[(s0, s1, cfg[2])] - q0 * q1) < 1e-12
 
-    print("[PASS] Multi-slot Reset Values (2-slot & 3-slot) exact Rule 2 joint probabilities verified!")
+    print("[PASS] Multi-slot Reset Values (2-slot & 3-slot) exact 3-bucket Rule 2 probabilities & metric consistency verified!")
 
 
 if __name__ == "__main__":
     test_official_ingame_probabilities()
     test_unified_matches_pure_effects_when_tier_1()
     test_rule2_reset_values_exact_closed_form()
+    test_extreme_double_locked_t15_t11_no_unlock_arbitrage()
     test_keep_apply_no_raw_html_and_api()
     test_p1_unlock_to_temp_reroll_guide_regression()
     test_multi_slot_reset_values_joint_probabilities()
-    print("\nALL RULE 1+2, P1 REGRESSION & OFFICIAL PROBABILITY TESTS PASSED!")
+    print("\nALL EXACT 3-BUCKET, RULE 1+2, P1 REGRESSION & OFFICIAL PROBABILITY TESTS PASSED!")

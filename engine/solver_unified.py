@@ -1,27 +1,24 @@
-"""Unified MDP Solver for NIKKE T10 Overload Gear (变更效果 + 重设数值 联合最优).
+"""Exact 3-Weight-Bucket Unified MDP Solver for NIKKE T10 Overload Gear (变更效果 + 重设数值 联合最优).
 
-Solves the two-operation decision process in ONE joint MDP using LOW/HIGH tier compression:
-- Actions at every state (slot_0, slot_1, slot_2, perm_lock_mask):
-  1. STOP (when both affix types AND their target minimum tiers are satisfied)
-  2. OVERLOAD (initial T9M -> T10, cost 1 stone, fixed Tier 11)
-  3. PERM_LOCK / PERM_UNLOCK (blue stone permanent lock, upfront 2 / 3 stones, unlock free)
-  4. CHANGE_EFFECTS (with 0 locks, perm locks, or Custom Lock temp locks):
-     rerolls unlocked slots' existence (100%/50%/30%), affix types (exact weighted without
-     replacement), AND random 1-15 tier (60%/35%/5% cumulative hit probability, with Rule 2
-     non-repeat adjustment when an unlocked slot rolls the same affix at the same position).
-  5. RESET_VALUES (with 0 locks, perm locks, or Custom Lock temp locks):
-     keeps exact affix types intact and rerolls ONLY the 1-15 value tiers of unlocked slots
-     with Rule 2 per-slot non-repeat renormalization.
-- Modeling accuracy note:
-  - The immediate step from the user's current gear uses exact concrete tiers (1-15).
-  - Subsequent MDP states compress tiers into LOW (< target) / HIGH (>= target) with conditional
-    expected Rule-2 transition probabilities (typical LOW-compression approximation error ~0.07%-0.11%
-    when chasing high tiers, keeping joint solve time in milliseconds).
-  - Pure-effect goals (all target tiers == 1) have zero tier-compression error.
+Solves the full two-operation decision process in ONE joint MDP with ZERO tier-compression
+error on Reset Values (T1-T15 exact equivalence buckets):
+- Official T1-T15 tiers partition into exactly 3 uniform-weight groups:
+  - T1-T5  (12% each, 60% total)
+  - T6-T10 (7% each,  35% total)
+  - T11-T15 (1% each, 5% total)
+- Splitting each target affix class along (tier < target_tier vs tier >= target_tier) x (3 weight
+  groups) yields at most 3-4 mathematically exact equivalence buckets per class. Under Rule 2
+  (re-rolling value never repeats the slot's current tier), every tier inside a bucket has
+  the exact same exclusion denominator (1 - w) and transition distribution.
+- Naturally discovers optimal Rule-2 tactics including intentional downgrade to T1-T5 (12%
+  exclusion boost) when chasing T15 from T11-T14 or T6-T10.
+- Uses integer-indexed precompiled transitions, locked-slice sorted prefix-sum Keep-vs-Apply
+  self-loop elimination, Modified Policy Iteration acceleration, and LRU solver caching.
 """
 
 from __future__ import annotations
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Dict, List, Optional, Sequence, Tuple
 import bisect
 import math
@@ -30,16 +27,35 @@ from .constants import (
     AFFIXES,
     AFFIX_ORDER,
     SLOT_PROBS,
+    TIER_PROBS,
     CostConfig,
     affix_value,
-    expected_hit_prob_from_high,
-    expected_hit_prob_from_low,
     tier_color,
     tier_hit_prob,
     tier_hit_prob_excluding,
 )
 
 EMPTY_SYM = 0  # Symbol 0 = empty slot
+
+# The 3 official uniform-weight tier groups (inclusive range, per-tier probability)
+_TIER_WEIGHT_GROUPS: Tuple[Tuple[Tuple[int, ...], float], ...] = (
+    ((1, 2, 3, 4, 5), 0.12),
+    ((6, 7, 8, 9, 10), 0.07),
+    ((11, 12, 13, 14, 15), 0.01),
+)
+
+
+@dataclass(frozen=True)
+class BucketSym:
+    """Exact tier-equivalence bucket symbol for a UnifiedAffixClass."""
+    sym_id: int
+    cls_id: int
+    is_high: bool        # True iff all tiers in this bucket satisfy >= target_tier
+    min_tier: int        # Lowest tier in this bucket (1..15)
+    max_tier: int        # Highest tier in this bucket (1..15)
+    tier_prob: float     # Per-tier probability weight (0.12 / 0.07 / 0.01)
+    mass: float          # Fresh roll probability mass of this bucket
+    label_range: str     # Human-readable range, e.g. "T1-5", "T6-10", "T11-14", "T15"
 
 
 @dataclass(frozen=True)
@@ -54,12 +70,21 @@ class UnifiedAffixClass:
     is_forbidden: bool
     score_weight: float
     target_tier: int     # 1..15 (1 means any tier is automatically HIGH)
-    p_hit: float         # P(tier >= target_tier) on fresh Change Effects roll
-    p_val_from_low: float   # Conditional Reset Values hit prob from LOW (Rule 2 non-repeat)
-    p_val_from_high: float  # Conditional Reset Values stay-HIGH prob from HIGH (Rule 2 non-repeat)
-    overload_high: bool  # Whether initial T11 satisfies >= target_tier
-    sym_high: int        # Symbol ID for (cls_id, HIGH)
-    sym_low: int         # Symbol ID for (cls_id, LOW), or 0 if target_tier == 1
+    p_hit: float         # P(tier >= target_tier) on fresh roll
+    syms: Tuple[BucketSym, ...]
+    overload_sym: int    # Symbol ID corresponding to initial T11
+    high_bucket_count: int
+    # Exact Rule-2 Reset-Values transition table: src_sym_id -> tuple of (dst_sym_id, prob)
+    val_trans: Dict[int, Tuple[Tuple[int, float], ...]]
+
+    def tier_to_sym(self, tier: int) -> int:
+        if len(self.syms) == 1:
+            return self.syms[0].sym_id
+        t = max(1, min(15, int(tier)))
+        for b in self.syms:
+            if b.min_tier <= t <= b.max_tier:
+                return b.sym_id
+        return self.syms[-1].sym_id
 
 
 @dataclass
@@ -73,11 +98,107 @@ class UnifiedTarget:
     min_score: float = 2.0
     forbidden: Tuple[str, ...] = ()
 
+    def cache_key(self) -> tuple:
+        req = tuple(sorted(set(self.required)))
+        des = tuple(sorted(set(self.desired)))
+        forb = tuple(sorted(set(self.forbidden)))
+        tiers = tuple(sorted((k, max(1, min(15, int(v)))) for k, v in (self.target_tiers or {}).items()))
+        wts = tuple(sorted((k, round(float(v), 4)) for k, v in (self.weights or {}).items()))
+        return (self.mode, req, des, int(self.target_count), tiers, wts, round(float(self.min_score), 4), forb)
+
+
+def _build_class_buckets(
+    cls_id: int, target_tier: int, start_sym: int
+) -> Tuple[Tuple[BucketSym, ...], int, int, int]:
+    """Create exact tier-weight bucket symbols for a class."""
+    if target_tier <= 1:
+        b = BucketSym(
+            sym_id=start_sym,
+            cls_id=cls_id,
+            is_high=True,
+            min_tier=1,
+            max_tier=15,
+            tier_prob=0.01,
+            mass=1.0,
+            label_range="T1-15",
+        )
+        return (b,), start_sym, 1, start_sym + 1
+
+    buckets: List[BucketSym] = []
+    nxt = start_sym
+    overload_sym = start_sym
+    high_cnt = 0
+
+    for tiers_tuple, w in _TIER_WEIGHT_GROUPS:
+        low_ts = [t for t in tiers_tuple if t < target_tier]
+        high_ts = [t for t in tiers_tuple if t >= target_tier]
+        if low_ts:
+            lbl = f"T{low_ts[0]}" if len(low_ts) == 1 else f"T{low_ts[0]}-{low_ts[-1]}"
+            b = BucketSym(
+                sym_id=nxt,
+                cls_id=cls_id,
+                is_high=False,
+                min_tier=low_ts[0],
+                max_tier=low_ts[-1],
+                tier_prob=w,
+                mass=len(low_ts) * w,
+                label_range=lbl,
+            )
+            if 11 in low_ts:
+                overload_sym = nxt
+            buckets.append(b)
+            nxt += 1
+        if high_ts:
+            lbl = f"T{high_ts[0]}" if len(high_ts) == 1 else f"T{high_ts[0]}-{high_ts[-1]}"
+            b = BucketSym(
+                sym_id=nxt,
+                cls_id=cls_id,
+                is_high=True,
+                min_tier=high_ts[0],
+                max_tier=high_ts[-1],
+                tier_prob=w,
+                mass=len(high_ts) * w,
+                label_range=lbl,
+            )
+            if 11 in high_ts:
+                overload_sym = nxt
+            buckets.append(b)
+            high_cnt += 1
+            nxt += 1
+
+    mass_sum = sum(b.mass for b in buckets)
+    if abs(mass_sum - 1.0) > 1e-12:
+        raise ValueError(f"Bucket masses do not sum to 1: {mass_sum}")
+    return tuple(buckets), overload_sym, high_cnt, nxt
+
+
+def _build_bucket_val_trans(
+    syms: Tuple[BucketSym, ...]
+) -> Dict[int, Tuple[Tuple[int, float], ...]]:
+    """Exact Rule-2 Reset-Values transition table between exact tier-weight buckets."""
+    if len(syms) == 1:
+        s = syms[0]
+        return {s.sym_id: ((s.sym_id, 1.0),)}
+
+    out: Dict[int, Tuple[Tuple[int, float], ...]] = {}
+    for src in syms:
+        denom = 1.0 - src.tier_prob
+        row: List[Tuple[int, float]] = []
+        for dst in syms:
+            num = dst.mass - (src.tier_prob if dst.sym_id == src.sym_id else 0.0)
+            if num > 1e-12:
+                row.append((dst.sym_id, num / denom))
+        total_p = sum(p for _, p in row)
+        if abs(total_p - 1.0) > 1e-11:
+            raise ValueError(f"Bucket val_trans not normalized: {total_p}")
+        out[src.sym_id] = tuple(row)
+    return out
+
 
 def _build_unified_classes(
     target: UnifiedTarget,
-) -> Tuple[List[UnifiedAffixClass], Dict[str, UnifiedAffixClass], Dict[int, Tuple[int, bool]]]:
-    """Compress the 9 official affixes into exact equivalence classes with tier-threshold flags."""
+) -> Tuple[List[UnifiedAffixClass], Dict[str, UnifiedAffixClass], Dict[int, BucketSym]]:
+    """Compress the 9 official affixes into exact equivalence classes with 3-weight tier buckets."""
     req_set = set(target.required)
     des_set = set(target.desired) | req_set
     forb_set = set(target.forbidden)
@@ -96,15 +217,13 @@ def _build_unified_classes(
             is_des = (code in des_set) and not is_forb
             sw = 1.0 if is_des else 0.0
 
-        # Target tier only applies to desired/required affixes
         t_min = max(1, min(15, int(tiers_map.get(code, 1)))) if (is_des or is_req) else 1
         sig = (is_req, is_forb, is_des, sw, bw, t_min)
         groups.setdefault(sig, []).append(code)
 
     classes: List[UnifiedAffixClass] = []
     code_to_cls: Dict[str, UnifiedAffixClass] = {}
-    # sym_info[sym_id] = (cls_id, is_high)
-    sym_info: Dict[int, Tuple[int, bool]] = {}
+    sym_info: Dict[int, BucketSym] = {}
     next_sym = 1
 
     for cls_id, (sig, codes) in enumerate(groups.items(), start=1):
@@ -120,16 +239,8 @@ def _build_unified_classes(
         else:
             label = f"无效({bw}%)"
 
-        sym_high = next_sym
-        sym_info[sym_high] = (cls_id, True)
-        next_sym += 1
-
-        if t_min > 1:
-            sym_low = next_sym
-            sym_info[sym_low] = (cls_id, False)
-            next_sym += 1
-        else:
-            sym_low = 0
+        syms, ov_sym, high_cnt, next_sym = _build_class_buckets(cls_id, t_min, next_sym)
+        val_trans = _build_bucket_val_trans(syms)
 
         cls = UnifiedAffixClass(
             cls_id=cls_id,
@@ -143,21 +254,22 @@ def _build_unified_classes(
             score_weight=sw,
             target_tier=t_min,
             p_hit=tier_hit_prob(t_min),
-            p_val_from_low=expected_hit_prob_from_low(t_min),
-            p_val_from_high=expected_hit_prob_from_high(t_min),
-            overload_high=(11 >= t_min),
-            sym_high=sym_high,
-            sym_low=sym_low,
+            syms=syms,
+            overload_sym=ov_sym,
+            high_bucket_count=high_cnt,
+            val_trans=val_trans,
         )
         classes.append(cls)
         for c in codes:
             code_to_cls[c] = cls
+        for b in syms:
+            sym_info[b.sym_id] = b
 
     return classes, code_to_cls, sym_info
 
 
 class UnifiedMDPSolver:
-    """Exact joint MDP solver for NIKKE T10 Change Effects + Reset Values."""
+    """Exact 3-weight-bucket joint MDP solver for NIKKE T10 Change Effects + Reset Values."""
 
     def __init__(self, target: UnifiedTarget, cost: CostConfig):
         self.target = target
@@ -166,9 +278,9 @@ class UnifiedMDPSolver:
         self.cls_by_id: Dict[int, UnifiedAffixClass] = {c.cls_id: c for c in self.classes}
         self.req_classes = [c for c in self.classes if c.is_required]
         self.forb_cls_ids = {c.cls_id for c in self.classes if c.is_forbidden}
-        self.has_tier_goals = any(c.target_tier > 1 for c in self.classes)
+        self.has_tier_goals = any(len(c.syms) > 1 for c in self.classes)
 
-        # Enumerate all valid 3-slot configurations (s0, s1, s2) using sym IDs
+        # Enumerate all valid 3-slot configurations (s0, s1, s2) using bucket sym IDs
         self.configs: List[Tuple[int, int, int]] = []
         self.config_to_idx: Dict[Tuple[int, int, int], int] = {}
         self._enumerate_configs()
@@ -180,7 +292,6 @@ class UnifiedMDPSolver:
         self._enumerate_states()
 
         # Precompute Change-Effects distributions keyed by locked_sig = (l0, l1, l2)
-        # where li is sym_id (>0) if locked, or -1 if unlocked.
         self.eff_dists: Dict[Tuple[int, int, int], List[Tuple[int, float]]] = {}
         self.overload_dist: List[Tuple[int, float]] = []
         self._build_effect_distributions()
@@ -194,25 +305,25 @@ class UnifiedMDPSolver:
         self._solve()
 
     def _enumerate_configs(self) -> None:
-        # Config 0: un-overloaded T9M piece (all 3 empty)
         self.configs.append((EMPTY_SYM, EMPTY_SYM, EMPTY_SYM))
         self.config_to_idx[(EMPTY_SYM, EMPTY_SYM, EMPTY_SYM)] = 0
 
         all_syms = list(self.sym_info.keys())
         mult = {c.cls_id: c.multiplicity for c in self.classes}
+        sym_cls = {sid: b.cls_id for sid, b in self.sym_info.items()}
 
         for s0 in all_syms:
-            c0 = self.sym_info[s0][0]
+            c0 = sym_cls[s0]
             for s1 in [EMPTY_SYM] + all_syms:
                 if s1 != EMPTY_SYM:
-                    c1 = self.sym_info[s1][0]
+                    c1 = sym_cls[s1]
                     if c1 == c0 and mult[c0] < 2:
                         continue
                 else:
                     c1 = 0
                 for s2 in [EMPTY_SYM] + all_syms:
                     if s2 != EMPTY_SYM:
-                        c2 = self.sym_info[s2][0]
+                        c2 = sym_cls[s2]
                         used = (1 if c0 == c2 else 0) + (1 if c1 == c2 else 0)
                         if used >= mult[c2]:
                             continue
@@ -224,57 +335,44 @@ class UnifiedMDPSolver:
         if cfg == (EMPTY_SYM, EMPTY_SYM, EMPTY_SYM):
             return False
 
-        # Check forbidden affixes (regardless of tier)
         for s in cfg:
-            if s != EMPTY_SYM and self.sym_info[s][0] in self.forb_cls_ids:
+            if s != EMPTY_SYM and self.sym_info[s].cls_id in self.forb_cls_ids:
                 return False
 
-        # Count HIGH-tier occurrences per class (required & desired must meet their target_tier!)
         high_counts: Dict[int, int] = {}
+        des_high_cnt = 0
+        total_score = 0.0
         for s in cfg:
-            if s != EMPTY_SYM:
-                cid, is_high = self.sym_info[s]
-                if is_high:
-                    high_counts[cid] = high_counts.get(cid, 0) + 1
+            if s == EMPTY_SYM:
+                continue
+            b = self.sym_info[s]
+            if b.is_high:
+                cid = b.cls_id
+                high_counts[cid] = high_counts.get(cid, 0) + 1
+                cls = self.cls_by_id[cid]
+                if cls.is_desired:
+                    des_high_cnt += 1
+                    total_score += cls.score_weight
 
-        # All required classes must have all their members present at HIGH tier
         for rc in self.req_classes:
             if high_counts.get(rc.cls_id, 0) < rc.multiplicity:
                 return False
 
         if self.target.mode == "score":
-            total_score = sum(
-                self.cls_by_id[self.sym_info[s][0]].score_weight
-                for s in cfg
-                if s != EMPTY_SYM and self.sym_info[s][1]
-            )
             return total_score + 1e-9 >= self.target.min_score
-        else:
-            des_high_cnt = sum(
-                1
-                for s in cfg
-                if s != EMPTY_SYM
-                and self.sym_info[s][1]
-                and self.cls_by_id[self.sym_info[s][0]].is_desired
-            )
-            return des_high_cnt >= self.target.target_count
+        return des_high_cnt >= self.target.target_count
 
     def _enumerate_states(self) -> None:
         for cfg_idx, cfg in enumerate(self.configs):
-            goal = self._check_goal(cfg)
             if cfg == (EMPTY_SYM, EMPTY_SYM, EMPTY_SYM):
                 self.state_to_idx[(cfg_idx, 0)] = len(self.states)
                 self.states.append((cfg_idx, 0))
                 self.is_goal.append(False)
                 continue
 
+            goal = self._check_goal(cfg)
             for mask in range(8):
-                valid = True
-                for i in range(3):
-                    if (mask & (1 << i)) and cfg[i] == EMPTY_SYM:
-                        valid = False
-                        break
-                if not valid:
+                if ((mask & 1) and cfg[0] == EMPTY_SYM) or ((mask & 2) and cfg[1] == EMPTY_SYM) or ((mask & 4) and cfg[2] == EMPTY_SYM):
                     continue
                 self.state_to_idx[(cfg_idx, mask)] = len(self.states)
                 self.states.append((cfg_idx, mask))
@@ -291,13 +389,13 @@ class UnifiedMDPSolver:
         base_used: Dict[int, int] = {}
         for sym in locked_sig:
             if sym > 0:
-                cid = self.sym_info[sym][0]
+                cid = self.sym_info[sym].cls_id
                 base_used[cid] = base_used.get(cid, 0) + 1
 
         dist: Dict[Tuple[int, int, int], float] = {}
 
         def recurse(slot_idx: int, cur: List[int], used: Dict[int, int], prob: float) -> None:
-            if prob <= 0.0:
+            if prob <= 1e-18:
                 return
             if slot_idx == 3:
                 key = (cur[0], cur[1], cur[2])
@@ -329,26 +427,27 @@ class UnifiedMDPSolver:
                 for c, w, rem in avail:
                     p_cls = prob * p_app * (w / total_w)
                     used[c.cls_id] = used.get(c.cls_id, 0) + 1
-                    if c.sym_low == 0:
-                        cur[slot_idx] = c.sym_high
+                    if len(c.syms) == 1:
+                        cur[slot_idx] = c.syms[0].sym_id
                         recurse(slot_idx + 1, cur, used, p_cls)
                     elif is_initial_overload:
-                        cur[slot_idx] = c.sym_high if c.overload_high else c.sym_low
+                        cur[slot_idx] = c.overload_sym
                         recurse(slot_idx + 1, cur, used, p_cls)
+                    elif existing_code and existing_tier > 0 and existing_code in c.codes:
+                        # Rule 2: if unlocked slot rolls the exact same affix at the same position,
+                        # its value tier cannot match existing_tier (renormalized over remaining 14)
+                        p_same = 1.0 / rem
+                        src_sym = c.tier_to_sym(existing_tier)
+                        excl_map = dict(c.val_trans[src_sym])
+                        for b in c.syms:
+                            p_b = p_same * excl_map.get(b.sym_id, 0.0) + (1.0 - p_same) * b.mass
+                            if p_b > 1e-18:
+                                cur[slot_idx] = b.sym_id
+                                recurse(slot_idx + 1, cur, used, p_cls * p_b)
                     else:
-                        # Rule 2: if this slot rolls the exact same affix at the same position,
-                        # its value tier cannot match existing_tier (re-rolls tier over remaining 14)
-                        p_h = c.p_hit
-                        if existing_code and existing_tier > 0 and existing_code in c.codes:
-                            p_same_code = 1.0 / rem
-                            p_excl = tier_hit_prob_excluding(c.target_tier, existing_tier)
-                            p_h = p_same_code * p_excl + (1.0 - p_same_code) * c.p_hit
-                        # Branch HIGH
-                        cur[slot_idx] = c.sym_high
-                        recurse(slot_idx + 1, cur, used, p_cls * p_h)
-                        # Branch LOW
-                        cur[slot_idx] = c.sym_low
-                        recurse(slot_idx + 1, cur, used, p_cls * (1.0 - p_h))
+                        for b in c.syms:
+                            cur[slot_idx] = b.sym_id
+                            recurse(slot_idx + 1, cur, used, p_cls * b.mass)
                     used[c.cls_id] -= 1
 
         recurse(0, [EMPTY_SYM, EMPTY_SYM, EMPTY_SYM], dict(base_used), 1.0)
@@ -360,26 +459,20 @@ class UnifiedMDPSolver:
 
     def _build_effect_distributions(self) -> None:
         self.overload_dist = self._compute_eff_dist((-1, -1, -1), is_initial_overload=True)
-        sigs = set()
-        sigs.add((-1, -1, -1))
+        sigs = {(-1, -1, -1)}
         for cfg in self.configs:
             if cfg == (EMPTY_SYM, EMPTY_SYM, EMPTY_SYM):
                 continue
             for total_mask in range(7):
                 if bin(total_mask).count("1") > 2:
                     continue
-                ok = True
-                sig = []
-                for i in range(3):
-                    if total_mask & (1 << i):
-                        if cfg[i] == EMPTY_SYM:
-                            ok = False
-                            break
-                        sig.append(cfg[i])
-                    else:
-                        sig.append(-1)
-                if ok:
-                    sigs.add(tuple(sig))
+                if ((total_mask & 1) and cfg[0] == EMPTY_SYM) or ((total_mask & 2) and cfg[1] == EMPTY_SYM) or ((total_mask & 4) and cfg[2] == EMPTY_SYM):
+                    continue
+                sigs.add((
+                    cfg[0] if (total_mask & 1) else -1,
+                    cfg[1] if (total_mask & 2) else -1,
+                    cfg[2] if (total_mask & 4) else -1,
+                ))
 
         for sig in sigs:
             self.eff_dists[sig] = self._compute_eff_dist(sig, is_initial_overload=False)
@@ -390,37 +483,38 @@ class UnifiedMDPSolver:
         total_lock_mask: int,
         cur_tiers: Optional[Sequence[int]] = None,
     ) -> List[Tuple[int, float]]:
-        """Distribution over resulting cfg_idx on Reset Values (Rule 2 per-slot non-repeat; exact on cur_tiers, LOW/HIGH conditional average otherwise)."""
-        var_slots: List[Tuple[int, UnifiedAffixClass, float]] = []
+        """Exact distribution over resulting cfg_idx on Reset Values (Rule 2 per-slot non-repeat).
+
+        Because each BucketSym represents tiers with identical per-tier weight (12% / 7% / 1%),
+        this distribution is mathematically exact for all tiers T1-T15.
+        """
+        var_slots: List[Tuple[int, Tuple[Tuple[int, float], ...]]] = []
         for i in range(3):
             if (total_lock_mask & (1 << i)) or cfg[i] == EMPTY_SYM:
                 continue
-            cid, is_high_now = self.sym_info[cfg[i]]
-            cls = self.cls_by_id[cid]
-            if cls.sym_low != 0:
-                if cur_tiers is not None and cur_tiers[i]:
-                    p_h = tier_hit_prob_excluding(cls.target_tier, int(cur_tiers[i]))
-                else:
-                    p_h = cls.p_val_from_high if is_high_now else cls.p_val_from_low
-                var_slots.append((i, cls, p_h))
+            b = self.sym_info[cfg[i]]
+            cls = self.cls_by_id[b.cls_id]
+            if len(cls.syms) > 1:
+                src_sym = cls.tier_to_sym(int(cur_tiers[i])) if (cur_tiers and cur_tiers[i]) else b.sym_id
+                var_slots.append((i, cls.val_trans[src_sym]))
 
         if not var_slots:
             return [(self.config_to_idx[cfg], 1.0)]
 
         out: List[Tuple[int, float]] = []
         n_var = len(var_slots)
-        for bits in range(1 << n_var):
-            cur = list(cfg)
-            p = 1.0
-            for bi, (slot_i, cls, p_h) in enumerate(var_slots):
-                if bits & (1 << bi):
-                    cur[slot_i] = cls.sym_high
-                    p *= p_h
-                else:
-                    cur[slot_i] = cls.sym_low
-                    p *= (1.0 - p_h)
-            if p > 0.0:
-                out.append((self.config_to_idx[(cur[0], cur[1], cur[2])], p))
+
+        def rec(idx: int, cur: List[int], prob: float) -> None:
+            if idx == n_var:
+                if prob > 0.0:
+                    out.append((self.config_to_idx[(cur[0], cur[1], cur[2])], prob))
+                return
+            slot_i, trans = var_slots[idx]
+            for dst_sym, p in trans:
+                cur[slot_i] = dst_sym
+                rec(idx + 1, cur, prob * p)
+
+        rec(0, list(cfg), 1.0)
         total_p = sum(p for _, p in out)
         if abs(total_p - 1.0) > 1e-9:
             raise ValueError(f"Reset-values distribution not normalized: sum={total_p}")
@@ -434,14 +528,13 @@ class UnifiedMDPSolver:
         )
 
     def _can_improve_via_reset_values(self, cfg: Tuple[int, int, int], total_lock_mask: int) -> bool:
-        """Quick check: does at least one unlocked slot have a LOW symbol that could upgrade?"""
+        """Check whether at least one unlocked slot has a multi-bucket tier goal."""
         if not self.has_tier_goals:
             return False
         for i in range(3):
             if (total_lock_mask & (1 << i)) or cfg[i] == EMPTY_SYM:
                 continue
-            cid, is_high = self.sym_info[cfg[i]]
-            if not is_high and self.cls_by_id[cid].sym_low != 0:
+            if len(self.cls_by_id[self.sym_info[cfg[i]].cls_id].syms) > 1:
                 return True
         return False
 
@@ -472,11 +565,11 @@ class UnifiedMDPSolver:
         if k_perm < 3:
             actions.append(("EFF_REROLL", 0))
 
-        # 4. Standard Reset Values (keeping perm_mask) - only useful if an unlocked slot is LOW
+        # 4. Standard Reset Values (keeping perm_mask)
         if k_perm < 3 and self._can_improve_via_reset_values(cfg, perm_mask):
             actions.append(("VAL_REROLL", 0))
 
-        # 5. Temporary lock actions (Custom Lock) for BOTH Change Effects and Reset Values!
+        # 5. Temporary lock actions (Custom Lock) for BOTH Change Effects and Reset Values
         if self.cost.allow_temp_lock and self.cost.keys_per_stone > 0 and k_perm < 2:
             for temp_mask in range(1, 7):
                 if temp_mask & perm_mask:
@@ -484,63 +577,13 @@ class UnifiedMDPSolver:
                 k_temp = bin(temp_mask).count("1")
                 if k_perm + k_temp > 2:
                     continue
-                ok = True
-                for i in range(3):
-                    if (temp_mask & (1 << i)) and cfg[i] == EMPTY_SYM:
-                        ok = False
-                        break
-                if not ok:
+                if ((temp_mask & 1) and cfg[0] == EMPTY_SYM) or ((temp_mask & 2) and cfg[1] == EMPTY_SYM) or ((temp_mask & 4) and cfg[2] == EMPTY_SYM):
                     continue
                 actions.append(("EFF_TEMP_REROLL", temp_mask))
                 if self._can_improve_via_reset_values(cfg, perm_mask | temp_mask):
                     actions.append(("VAL_TEMP_REROLL", temp_mask))
 
         return actions
-
-    def _eval_action(self, state_idx: int, action: Tuple[str, int], V: List[float]) -> float:
-        at, param = action
-        cfg_idx, perm_mask = self.states[state_idx]
-        cfg = self.configs[cfg_idx]
-
-        if at == "STOP":
-            return 0.0
-
-        if at == "OVERLOAD":
-            return 1.0 + sum(
-                p * V[self.state_to_idx[(nc, 0)]] for nc, p in self.overload_dist
-            )
-
-        if at == "PERM_UNLOCK":
-            return V[self.state_to_idx[(cfg_idx, perm_mask & ~param)]]
-
-        if at == "PERM_LOCK":
-            kp = bin(perm_mask).count("1")
-            return self.cost.perm_lock_cost(kp) + V[self.state_to_idx[(cfg_idx, perm_mask | param)]]
-
-        kp = bin(perm_mask).count("1")
-        is_temp = at in ("EFF_TEMP_REROLL", "VAL_TEMP_REROLL")
-        tm = param if is_temp else 0
-        kt = bin(tm).count("1")
-        eq_cost, _, _ = self.cost.roll_eq_cost(kp, kt)
-        total_mask = perm_mask | tm
-
-        if at in ("EFF_REROLL", "EFF_TEMP_REROLL"):
-            dist = self.eff_dists[self._locked_sig(cfg, total_mask)]
-        else:
-            dist = self._reset_values_dist(cfg, total_mask)
-
-        v_self = V[state_idx]
-        p_b = 0.0
-        wb = 0.0
-        for nc, p in dist:
-            vn = V[self.state_to_idx[(nc, perm_mask)]]
-            if vn < v_self - 1e-12:
-                p_b += p
-                wb += p * vn
-
-        if p_b <= 1e-15:
-            return 1e9
-        return (eq_cost + wb) / p_b
 
     def _solve(self) -> None:
         n = len(self.states)
@@ -554,51 +597,101 @@ class UnifiedMDPSolver:
 
         V = [0.0 if self.is_goal[i] else 1e6 for i in range(n)]
         policy: List[Tuple[str, int]] = [("STOP", 0)] * n
-        legal = [self._legal_actions(i) for i in range(n)]
+        state_to_idx = self.state_to_idx
+        is_goal = self.is_goal
 
-        # Pre-group states by (perm_mask, total_mask, locked_sig) for fast O(N log N) EFF_REROLL sweeps!
-        # Group key: (perm_mask, is_temp, temp_mask, locked_sig) -> list of state_idx
-        eff_groups: Dict[Tuple[int, int, Tuple[int, int, int]], List[int]] = {}
+        # Precompile all transitions directly to integer dst_state_idx (zero dict lookups in VI!)
+        # Action kind codes: 0=OVERLOAD, 1=PERM_UNLOCK, 2=PERM_LOCK, 3=VAL_REROLL, 4=VAL_TEMP_REROLL
+        eff_groups_raw: Dict[Tuple[int, int, Tuple[int, int, int]], List[int]] = {}
+        fast_actions: List[List[Tuple[int, int, float, object]]] = [[] for _ in range(n)]
+        val_dist_cfg_cache: Dict[Tuple[int, int], List[Tuple[int, float]]] = {}
+
+        ov_compiled = tuple((state_to_idx[(nc, 0)], p) for nc, p in self.overload_dist)
+
         for i in range(n):
-            if self.is_goal[i]:
+            if is_goal[i]:
                 continue
-            cfg_idx, pm = self.states[i]
-            cfg = self.configs[cfg_idx]
+            ci, pm = self.states[i]
+            cfg = self.configs[ci]
             if cfg == (EMPTY_SYM, EMPTY_SYM, EMPTY_SYM):
+                fast_actions[i].append((0, 0, 1.0, ov_compiled))
                 continue
-            for at, param in legal[i]:
-                if at == "EFF_REROLL":
-                    sig = self._locked_sig(cfg, pm)
-                    eff_groups.setdefault((pm, 0, sig), []).append(i)
-                elif at == "EFF_TEMP_REROLL":
-                    sig = self._locked_sig(cfg, pm | param)
-                    eff_groups.setdefault((pm, param, sig), []).append(i)
 
-        # Precompute non-eff actions per state (small: <= 10 actions per state)
-        fast_actions: List[List[Tuple[str, int]]] = [
-            [a for a in legal[i] if a[0] not in ("EFF_REROLL", "EFF_TEMP_REROLL")]
-            for i in range(n)
-        ]
+            kp = bin(pm).count("1")
+            for s in range(3):
+                if pm & (1 << s):
+                    bit = 1 << s
+                    fast_actions[i].append((1, bit, 0.0, state_to_idx[(ci, pm & ~bit)]))
 
-        # Hybrid Slice + Gauss-Seidel Value Iteration (converges in ~15-30 iterations!)
-        for _ in range(90):
+            if kp < 2:
+                lc = self.cost.perm_lock_cost(kp)
+                for s in range(3):
+                    if not (pm & (1 << s)) and cfg[s] != EMPTY_SYM:
+                        bit = 1 << s
+                        fast_actions[i].append((2, bit, lc, state_to_idx[(ci, pm | bit)]))
+
+            if kp < 3:
+                sig = self._locked_sig(cfg, pm)
+                eff_groups_raw.setdefault((pm, 0, sig), []).append(i)
+                if self._can_improve_via_reset_values(cfg, pm):
+                    ck = (ci, pm)
+                    d = val_dist_cfg_cache.get(ck)
+                    if d is None:
+                        d = self._reset_values_dist(cfg, pm)
+                        val_dist_cfg_cache[ck] = d
+                    compiled = tuple((state_to_idx[(nc, pm)], p) for nc, p in d)
+                    eq_c, _, _ = self.cost.roll_eq_cost(kp, 0)
+                    fast_actions[i].append((3, 0, eq_c, compiled))
+
+            if self.cost.allow_temp_lock and self.cost.keys_per_stone > 0 and kp < 2:
+                for tm in range(1, 7):
+                    if tm & pm:
+                        continue
+                    kt = bin(tm).count("1")
+                    if kp + kt > 2:
+                        continue
+                    if ((tm & 1) and cfg[0] == EMPTY_SYM) or ((tm & 2) and cfg[1] == EMPTY_SYM) or ((tm & 4) and cfg[2] == EMPTY_SYM):
+                        continue
+                    tmask = pm | tm
+                    sig = self._locked_sig(cfg, tmask)
+                    eff_groups_raw.setdefault((pm, tm, sig), []).append(i)
+                    if self._can_improve_via_reset_values(cfg, tmask):
+                        ck = (ci, tmask)
+                        d = val_dist_cfg_cache.get(ck)
+                        if d is None:
+                            d = self._reset_values_dist(cfg, tmask)
+                            val_dist_cfg_cache[ck] = d
+                        compiled = tuple((state_to_idx[(nc, pm)], p) for nc, p in d)
+                        eq_c, _, _ = self.cost.roll_eq_cost(kp, kt)
+                        fast_actions[i].append((4, tm, eq_c, compiled))
+
+        eff_groups: List[Tuple[float, Tuple[str, int], Tuple[Tuple[int, float], ...], List[int]]] = []
+        for (pm, tm, sig), st_list in eff_groups_raw.items():
+            kp = bin(pm).count("1")
+            kt = bin(tm).count("1")
+            eq_c, _, _ = self.cost.roll_eq_cost(kp, kt)
+            act = ("EFF_TEMP_REROLL", tm) if tm > 0 else ("EFF_REROLL", 0)
+            compiled_dist = tuple((state_to_idx[(nc, pm)], p) for nc, p in self.eff_dists[sig])
+            eff_groups.append((eq_c, act, compiled_dist, st_list))
+
+        kind_names = ("OVERLOAD", "PERM_UNLOCK", "PERM_LOCK", "VAL_REROLL", "VAL_TEMP_REROLL")
+        best_compiled: List[Optional[Tuple[int, float, object]]] = [None] * n
+        bisect_left = bisect.bisect_left
+
+        # Modified Policy Iteration + Locked-Slice Prefix-Sum Value Iteration
+        for _ in range(100):
             max_diff = 0.0
 
-            # Step A: Evaluate all EFF_REROLL / EFF_TEMP_REROLL actions in O(|G| log |G|) via prefix sums
-            for (pm, tm, sig), st_list in eff_groups.items():
-                kp = bin(pm).count("1")
-                kt = bin(tm).count("1")
-                eq_cost, _, _ = self.cost.roll_eq_cost(kp, kt)
-                act = ("EFF_TEMP_REROLL", tm) if tm > 0 else ("EFF_REROLL", 0)
-
-                dist = self.eff_dists[sig]
-                items = [(V[self.state_to_idx[(nc, pm)]], p) for nc, p in dist]
-                items.sort(key=lambda x: x[0])
-                vs = [x[0] for x in items]
+            # Step A: EFF_REROLL / EFF_TEMP_REROLL slice sweeps
+            for eq_c, act, cdist, st_list in eff_groups:
+                items = [(V[dst], p) for dst, p in cdist]
+                items.sort()
+                vs = []
                 pref_p = []
                 pref_w = []
                 cp = cw = 0.0
                 for v_i, p_i in items:
+                    vs.append(v_i)
                     cp += p_i
                     cw += p_i * v_i
                     pref_p.append(cp)
@@ -606,119 +699,241 @@ class UnifiedMDPSolver:
 
                 for i in st_list:
                     v_self = V[i]
-                    pos = bisect.bisect_left(vs, v_self - 1e-11)
-                    if pos > 0 and pref_p[pos - 1] > 1e-15:
-                        q = (eq_cost + pref_w[pos - 1]) / pref_p[pos - 1]
-                        if q < v_self - 1e-11:
-                            d = abs(v_self - q)
-                            if d > max_diff:
-                                max_diff = d
-                            V[i] = q
-                            policy[i] = act
+                    pos = bisect_left(vs, v_self - 1e-11)
+                    if pos > 0:
+                        pb = pref_p[pos - 1]
+                        if pb > 1e-15:
+                            q = (eq_c + pref_w[pos - 1]) / pb
+                            if q < v_self - 1e-11:
+                                d = v_self - q
+                                if d > max_diff:
+                                    max_diff = d
+                                V[i] = q
+                                policy[i] = act
+                                best_compiled[i] = None
 
-            # Step B: Evaluate OVERLOAD, PERM_LOCK, PERM_UNLOCK, VAL_REROLL, VAL_TEMP_REROLL
+            # Step B: Fast actions (OVERLOAD, PERM_UNLOCK, PERM_LOCK, VAL_REROLL, VAL_TEMP_REROLL)
             for i in range(n):
-                if self.is_goal[i]:
+                if is_goal[i]:
                     continue
-                best_q = V[i]
-                best_act = policy[i]
-                for act in fast_actions[i]:
-                    q = self._eval_action(i, act, V)
+                v_self = V[i]
+                best_q = v_self
+                best_a = None
+                for kind, param, cost_val, data in fast_actions[i]:
+                    if kind == 1 or kind == 2:
+                        q = cost_val + V[data]  # type: ignore[index]
+                    elif kind == 0:
+                        s = 0.0
+                        for dst, p in data:  # type: ignore[union-attr]
+                            s += p * V[dst]
+                        q = cost_val + s
+                    else:
+                        pb = wb = 0.0
+                        for dst, p in data:  # type: ignore[union-attr]
+                            vn = V[dst]
+                            if vn < v_self - 1e-11:
+                                pb += p
+                                wb += p * vn
+                        q = (cost_val + wb) / pb if pb > 1e-15 else 1e9
                     if q < best_q - 1e-11:
                         best_q = q
-                        best_act = act
-                if best_q < V[i] - 1e-11:
-                    d = abs(V[i] - best_q)
+                        best_a = (kind, param, cost_val, data)
+
+                if best_a is not None:
+                    d = v_self - best_q
                     if d > max_diff:
                         max_diff = d
                     V[i] = best_q
-                    policy[i] = best_act
+                    policy[i] = (kind_names[best_a[0]], best_a[1])
+                    best_compiled[i] = (best_a[0], best_a[2], best_a[3])
 
-            if max_diff < 1e-8:
+            if max_diff < 1e-9:
                 break
 
-        # Final clean greedy policy pass
+            # Step C: 4 quick Gauss-Seidel policy-eval sweeps on fast actions
+            for _ in range(4):
+                eval_diff = 0.0
+                for i in range(n):
+                    bc = best_compiled[i]
+                    if bc is None:
+                        continue
+                    kind, cost_val, data = bc
+                    v_self = V[i]
+                    if kind == 1 or kind == 2:
+                        q = cost_val + V[data]  # type: ignore[index]
+                    elif kind == 0:
+                        s = 0.0
+                        for dst, p in data:  # type: ignore[union-attr]
+                            s += p * V[dst]
+                        q = cost_val + s
+                    else:
+                        pb = wb = 0.0
+                        for dst, p in data:  # type: ignore[union-attr]
+                            vn = V[dst]
+                            if vn < v_self - 1e-11:
+                                pb += p
+                                wb += p * vn
+                        if pb <= 1e-15:
+                            continue
+                        q = (cost_val + wb) / pb
+                    if q < v_self - 1e-11:
+                        d = v_self - q
+                        if d > eval_diff:
+                            eval_diff = d
+                        V[i] = q
+                if eval_diff < 1e-10:
+                    break
+
+        # Final clean greedy policy pass (ensures strict Bellman consistency across all actions)
+        best_V = list(V)
         for i in range(n):
-            if self.is_goal[i]:
-                V[i] = 0.0
+            if is_goal[i]:
+                best_V[i] = 0.0
                 policy[i] = ("STOP", 0)
                 continue
+            v_self = V[i]
             best_q = math.inf
-            best_act = legal[i][0]
-            for act in legal[i]:
-                q = self._eval_action(i, act, V)
+            best_act = policy[i]
+            for kind, param, cost_val, data in fast_actions[i]:
+                if kind == 1 or kind == 2:
+                    q = cost_val + V[data]  # type: ignore[index]
+                elif kind == 0:
+                    q = cost_val + sum(p * V[dst] for dst, p in data)  # type: ignore[union-attr]
+                else:
+                    pb = wb = 0.0
+                    for dst, p in data:  # type: ignore[union-attr]
+                        vn = V[dst]
+                        if vn < v_self - 1e-10:
+                            pb += p
+                            wb += p * vn
+                    q = (cost_val + wb) / pb if pb > 1e-15 else 1e9
                 if q < best_q - 1e-10:
                     best_q = q
-                    best_act = act
-            V[i] = best_q
+                    best_act = (kind_names[kind], param)
+            best_V[i] = best_q
             policy[i] = best_act
 
-        self.V = V
-        self.policy = policy
-        self._evaluate_metrics()
+        for eq_c, act, cdist, st_list in eff_groups:
+            items = [(V[dst], p) for dst, p in cdist]
+            items.sort()
+            vs = []
+            pref_p = []
+            pref_w = []
+            cp = cw = 0.0
+            for v_i, p_i in items:
+                vs.append(v_i)
+                cp += p_i
+                cw += p_i * v_i
+                pref_p.append(cp)
+                pref_w.append(cw)
+            for i in st_list:
+                v_self = V[i]
+                pos = bisect_left(vs, v_self - 1e-10)
+                if pos > 0 and pref_p[pos - 1] > 1e-15:
+                    q = (eq_c + pref_w[pos - 1]) / pref_p[pos - 1]
+                    if q < best_V[i] - 1e-10:
+                        best_V[i] = q
+                        policy[i] = act
 
-    def _evaluate_metrics(self) -> None:
+        self.V = best_V
+        self.policy = policy
+        self._evaluate_metrics(val_dist_cfg_cache)
+
+    def _evaluate_metrics(
+        self, val_dist_cfg_cache: Dict[Tuple[int, int], List[Tuple[int, float]]]
+    ) -> None:
         """Exact separate expected stones, keys, and roll counts under optimal policy."""
         n = len(self.states)
         S = [0.0] * n
         K = [0.0] * n
         R = [0.0] * n
+        V = self.V
+        state_to_idx = self.state_to_idx
+        is_goal = self.is_goal
 
-        # Group states whose optimal action is an EFF roll for fast evaluation
-        for _ in range(70):
+        # Precompile per-state policy transition for fast zero-dict-lookup Gauss-Seidel sweeps
+        # Entry types:
+        #   0: goal/stop
+        #   1: (1, nxt_idx, add_s)  [PERM_UNLOCK / PERM_LOCK]
+        #   2: (2, [(dst, p), ...]) [OVERLOAD]
+        #   3: (3, roll_s, roll_k, p_b, [(dst, p), ...]) [ROLL with filtered improving transitions]
+        compiled_pol: List[tuple] = [(0,)] * n
+        for i in range(n):
+            if is_goal[i]:
+                continue
+            at, param = self.policy[i]
+            ci, pm = self.states[i]
+            cfg = self.configs[ci]
+
+            if at == "OVERLOAD":
+                compiled_pol[i] = (2, tuple((state_to_idx[(nc, 0)], p) for nc, p in self.overload_dist))
+            elif at == "PERM_UNLOCK":
+                compiled_pol[i] = (1, state_to_idx[(ci, pm & ~param)], 0.0)
+            elif at == "PERM_LOCK":
+                kp = bin(pm).count("1")
+                compiled_pol[i] = (1, state_to_idx[(ci, pm | param)], self.cost.perm_lock_cost(kp))
+            elif at in ("EFF_REROLL", "EFF_TEMP_REROLL", "VAL_REROLL", "VAL_TEMP_REROLL"):
+                kp = bin(pm).count("1")
+                tm = param if at in ("EFF_TEMP_REROLL", "VAL_TEMP_REROLL") else 0
+                kt = bin(tm).count("1")
+                _, roll_s, roll_k = self.cost.roll_eq_cost(kp, kt)
+                tmask = pm | tm
+                if at in ("EFF_REROLL", "EFF_TEMP_REROLL"):
+                    dist = self.eff_dists[self._locked_sig(cfg, tmask)]
+                else:
+                    dist = val_dist_cfg_cache.get((ci, tmask))
+                    if dist is None:
+                        dist = self._reset_values_dist(cfg, tmask)
+                v_self = V[i]
+                imp = []
+                p_b = 0.0
+                for nc, p in dist:
+                    nxt = state_to_idx[(nc, pm)]
+                    if V[nxt] < v_self - 1e-10:
+                        p_b += p
+                        imp.append((nxt, p))
+                compiled_pol[i] = (3, roll_s, roll_k, p_b, tuple(imp))
+
+        for _ in range(120):
             max_diff = 0.0
             for i in range(n):
-                if self.is_goal[i]:
+                cp = compiled_pol[i]
+                kind = cp[0]
+                if kind == 0:
                     continue
-                at, param = self.policy[i]
-                cfg_idx, pm = self.states[i]
-                cfg = self.configs[cfg_idx]
-
-                if at == "OVERLOAD":
-                    ns = 1.0 + sum(p * S[self.state_to_idx[(nc, 0)]] for nc, p in self.overload_dist)
-                    nk = sum(p * K[self.state_to_idx[(nc, 0)]] for nc, p in self.overload_dist)
-                    nr = 1.0 + sum(p * R[self.state_to_idx[(nc, 0)]] for nc, p in self.overload_dist)
-                elif at == "PERM_UNLOCK":
-                    nxt = self.state_to_idx[(cfg_idx, pm & ~param)]
-                    ns, nk, nr = S[nxt], K[nxt], R[nxt]
-                elif at == "PERM_LOCK":
-                    kp = bin(pm).count("1")
-                    nxt = self.state_to_idx[(cfg_idx, pm | param)]
-                    ns = self.cost.perm_lock_cost(kp) + S[nxt]
-                    nk, nr = K[nxt], R[nxt]
-                elif at in ("EFF_REROLL", "EFF_TEMP_REROLL", "VAL_REROLL", "VAL_TEMP_REROLL"):
-                    kp = bin(pm).count("1")
-                    tm = param if at in ("EFF_TEMP_REROLL", "VAL_TEMP_REROLL") else 0
-                    kt = bin(tm).count("1")
-                    _, roll_s, roll_k = self.cost.roll_eq_cost(kp, kt)
-                    total_mask = pm | tm
-                    if at in ("EFF_REROLL", "EFF_TEMP_REROLL"):
-                        dist = self.eff_dists[self._locked_sig(cfg, total_mask)]
-                    else:
-                        dist = self._reset_values_dist(cfg, total_mask)
-                    v_self = self.V[i]
-                    p_b = ws = wk = wr = 0.0
-                    for nc, p in dist:
-                        nxt = self.state_to_idx[(nc, pm)]
-                        if self.V[nxt] < v_self - 1e-10:
-                            p_b += p
-                            ws += p * S[nxt]
-                            wk += p * K[nxt]
-                            wr += p * R[nxt]
+                if kind == 1:
+                    nxt, add_s = cp[1], cp[2]
+                    ns = add_s + S[nxt]
+                    nk = K[nxt]
+                    nr = R[nxt]
+                elif kind == 2:
+                    ws = wk = wr = 0.0
+                    for dst, p in cp[1]:
+                        ws += p * S[dst]
+                        wk += p * K[dst]
+                        wr += p * R[dst]
+                    ns = 1.0 + ws
+                    nk = wk
+                    nr = 1.0 + wr
+                else:
+                    roll_s, roll_k, p_b, imp = cp[1], cp[2], cp[3], cp[4]
                     if p_b <= 1e-15:
                         ns = nk = nr = math.inf
                     else:
+                        ws = wk = wr = 0.0
+                        for dst, p in imp:
+                            ws += p * S[dst]
+                            wk += p * K[dst]
+                            wr += p * R[dst]
                         ns = (roll_s + ws) / p_b
                         nk = (roll_k + wk) / p_b
                         nr = (1.0 + wr) / p_b
-                else:
-                    ns = nk = nr = 0.0
 
                 d = max(abs(S[i] - ns), abs(K[i] - nk), abs(R[i] - nr))
                 if d > max_diff:
                     max_diff = d
                 S[i], K[i], R[i] = ns, nk, nr
-            if max_diff < 1e-7:
+            if max_diff < 1e-8:
                 break
 
         self.exp_stones = S
@@ -731,19 +946,16 @@ class UnifiedMDPSolver:
         tiers: Sequence[int],
         locks: Sequence[bool],
     ) -> int:
-        """Map concrete 3-slot (affix, tier, lock) gear input to exact state index."""
+        """Map concrete 3-slot (affix, tier, lock) gear input to exact 3-bucket state index."""
         syms = []
         for i in range(3):
-            code = slots[i]
-            if not code or code not in self.code_to_cls:
+            code = slots[i] if i < len(slots) else None
+            if not code or code not in AFFIXES:
                 syms.append(EMPTY_SYM)
             else:
                 cls = self.code_to_cls[code]
-                t = max(1, min(15, int(tiers[i]) if tiers[i] else 11))
-                if cls.sym_low == 0 or t >= cls.target_tier:
-                    syms.append(cls.sym_high)
-                else:
-                    syms.append(cls.sym_low)
+                t = int(tiers[i]) if i < len(tiers) and tiers[i] else 11
+                syms.append(cls.tier_to_sym(t))
 
         if syms[0] == EMPTY_SYM:
             return self.state_to_idx[(0, 0)]
@@ -845,7 +1057,7 @@ class UnifiedMDPSolver:
                 "op_kind": "VALUES",
                 "param": 0,
                 "title": "【重设数值】保持当前锁直接洗数值" if kp > 0 else "【重设数值】不锁直接重设数值",
-                "subtitle": f"词条种类已就位！本次耗 {rs:.0f} 蓝石头只重随等级(1~15级)，高就应用、低就维持。",
+                "subtitle": f"词条种类已就位！本次耗 {rs:.0f} 蓝石头只重随等级(1~15级)，按下方指南应用或维持。",
                 "badge": "带锁洗数值" if kp > 0 else "裸洗数值",
                 "badge_style": "primary" if kp > 0 else "info",
             }
@@ -880,7 +1092,10 @@ class UnifiedMDPSolver:
         tiers: Sequence[int],
     ) -> Tuple[float, float, float, float, Optional[float]]:
         """Evaluate an action from the user's exact (slots, tiers) using Rule 2 non-repeat probs.
+
         Returns (eq_cost, exp_stones, exp_keys, exp_rolls, improve_prob_pct).
+        Follows PERM_LOCK / PERM_UNLOCK chains with strict cycle detection so neither
+        lock->unlock nor unlock->lock can ever form a false shortcut.
         """
         at, param = act
         cfg_idx, pm = self.states[state_idx]
@@ -896,22 +1111,36 @@ class UnifiedMDPSolver:
                 self.exp_rolls[state_idx],
                 None,
             )
-        if at == "PERM_UNLOCK":
-            nxt = self.state_to_idx[(cfg_idx, pm & ~param)]
-            return self.V[nxt], self.exp_stones[nxt], self.exp_keys[nxt], self.exp_rolls[nxt], None
-        if at == "PERM_LOCK":
-            kp = bin(pm).count("1")
-            nxt_pm = pm | param
-            nxt = self.state_to_idx[(cfg_idx, nxt_pm)]
-            lock_c = self.cost.perm_lock_cost(kp)
-            nxt_act = self.policy[nxt]
-            # Never treat a lock -> immediate unlock cycle as a valid shortcut
-            if nxt_act[0] == "PERM_UNLOCK" and (nxt_pm & ~nxt_act[1]) == pm:
-                return 1e9, 1e9, 0.0, 1e9, None
-            if nxt_act[0] in ("VAL_REROLL", "VAL_TEMP_REROLL", "EFF_REROLL", "EFF_TEMP_REROLL"):
-                ne, ns, nk, nr, _ = self._eval_exact_from_concrete(nxt, nxt_act, slots, tiers)
-                return lock_c + ne, lock_c + ns, nk, nr, None
-            return lock_c + self.V[nxt], lock_c + self.exp_stones[nxt], self.exp_keys[nxt], self.exp_rolls[nxt], None
+
+        if at in ("PERM_LOCK", "PERM_UNLOCK"):
+            visited_pm = {pm}
+            cur_pm = pm
+            cur_act = act
+            total_lock_c = 0.0
+            while cur_act[0] in ("PERM_LOCK", "PERM_UNLOCK"):
+                if cur_act[0] == "PERM_LOCK":
+                    total_lock_c += self.cost.perm_lock_cost(bin(cur_pm).count("1"))
+                    cur_pm = cur_pm | cur_act[1]
+                else:
+                    cur_pm = cur_pm & ~cur_act[1]
+                if cur_pm in visited_pm:
+                    # Reject lock->unlock or unlock->lock cycle
+                    return 1e9, 1e9, 0.0, 1e9, None
+                visited_pm.add(cur_pm)
+                nxt_state = self.state_to_idx[(cfg_idx, cur_pm)]
+                cur_act = self.policy[nxt_state]
+
+            nxt_state = self.state_to_idx[(cfg_idx, cur_pm)]
+            if cur_act[0] in ("VAL_REROLL", "VAL_TEMP_REROLL", "EFF_REROLL", "EFF_TEMP_REROLL"):
+                ne, ns, nk, nr, _ = self._eval_exact_from_concrete(nxt_state, cur_act, slots, tiers)
+                return total_lock_c + ne, total_lock_c + ns, nk, nr, None
+            return (
+                total_lock_c + self.V[nxt_state],
+                total_lock_c + self.exp_stones[nxt_state],
+                self.exp_keys[nxt_state],
+                self.exp_rolls[nxt_state],
+                None,
+            )
 
         kp = bin(pm).count("1")
         tm = param if at in ("EFF_TEMP_REROLL", "VAL_TEMP_REROLL") else 0
@@ -965,7 +1194,6 @@ class UnifiedMDPSolver:
                 "error": "当前目标配置无法达成（请检查必选词条是否超过 3 条，或与避雷词条冲突）。",
             }
 
-        # Rank all legal actions using exact current-tier Rule 2 probabilities
         legal = self._legal_actions(state_idx)
         evaluated = []
         for act in legal:
@@ -988,13 +1216,9 @@ class UnifiedMDPSolver:
                 "is_best": (act == best_act),
             })
 
-        # Permanent Lock vs Temporary Lock verdict
         lock_verdict = self._build_lock_verdict(state_idx, slots, tiers, locks, available_keys)
-
-        # Keep vs Apply guide (with exact current-tier Rule 2 probabilities)
         keep_apply = self._build_keep_apply_guide(state_idx, best_act, slots, tiers)
 
-        # Current slot status summary
         slot_summary = []
         for i in range(3):
             code = slots[i]
@@ -1064,7 +1288,6 @@ class UnifiedMDPSolver:
                 "detail": "最多同时锁定 2 条；可直接洗剩下 1 条，或按最优建议先解锁低价值词条。",
             }
 
-        # Best free roll (either Change Effects or Reset Values) using exact Rule 2 probs
         q_free_eff = self._eval_exact_from_concrete(state_idx, ("EFF_REROLL", 0), slots, tiers)[0]
         q_free_val = (
             self._eval_exact_from_concrete(state_idx, ("VAL_REROLL", 0), slots, tiers)[0]
@@ -1074,7 +1297,6 @@ class UnifiedMDPSolver:
         q_free = min(q_free_eff, q_free_val)
 
         candidates = []
-        # Check every single unlocked non-empty slot (and pairs when kp == 0)
         lock_masks_to_check: List[Tuple[int, str, str, int]] = []
         for i in range(3):
             if not (pm & (1 << i)) and cfg[i] != EMPTY_SYM:
@@ -1109,7 +1331,6 @@ class UnifiedMDPSolver:
                 q_perm = upfront + self.V[nxt_idx]
                 exp_rolls_after = self.exp_rolls[nxt_idx]
 
-            # Best temporary lock roll (Change Effects or Reset Values) using exact Rule 2 probs
             q_temp = math.inf
             temp_op = "变更效果"
             if self.cost.allow_temp_lock and self.cost.keys_per_stone > 0:
@@ -1211,7 +1432,6 @@ class UnifiedMDPSolver:
     ) -> Optional[dict]:
         cfg_idx, pm = self.states[state_idx]
         cfg = self.configs[cfg_idx]
-        at, param = best_act
 
         eff_state = state_idx
         eff_pm = pm
@@ -1273,8 +1493,8 @@ class UnifiedMDPSolver:
                         pills.append({"slot": slot_i + 1, "text": "空", "style": "empty"})
                         sig_parts.append("EMPTY")
                     else:
-                        cid, is_h = self.sym_info[s]
-                        cls = self.cls_by_id[cid]
+                        b = self.sym_info[s]
+                        cls = self.cls_by_id[b.cls_id]
                         if not cls.is_desired and not cls.is_required:
                             if cls.is_forbidden:
                                 pills.append({"slot": slot_i + 1, "text": "避雷", "style": "danger"})
@@ -1284,19 +1504,32 @@ class UnifiedMDPSolver:
                                 sig_parts.append("OTHER")
                         else:
                             short = "/".join(AFFIXES[c]["short"] for c in cls.codes)
-                            if cls.sym_low != 0:
-                                if is_h:
-                                    lbl = f"{short}≥T{cls.target_tier} ✓"
-                                    pills.append({"slot": slot_i + 1, "text": lbl, "style": "ok"})
-                                    sig_parts.append(f"H:{cid}")
-                                else:
-                                    lbl = f"{short} 未达T{cls.target_tier}"
-                                    pills.append({"slot": slot_i + 1, "text": lbl, "style": "low"})
-                                    sig_parts.append(f"L:{cid}")
-                            else:
-                                lbl = f"{short} ✓"
+                            if len(cls.syms) == 1:
+                                pills.append({"slot": slot_i + 1, "text": f"{short} ✓", "style": "ok"})
+                                sig_parts.append(f"OK:{cls.cls_id}")
+                            elif b.is_high:
+                                lbl = (
+                                    f"{short}≥T{cls.target_tier} ✓"
+                                    if cls.high_bucket_count == 1
+                                    else f"{short} {b.label_range} ✓"
+                                )
                                 pills.append({"slot": slot_i + 1, "text": lbl, "style": "ok"})
-                                sig_parts.append(f"OK:{cid}")
+                                sig_parts.append(f"H:{s}")
+                            else:
+                                # Detect Rule-2 intentional downgrade (higher exclusion weight bucket!)
+                                is_downgrade = False
+                                if op_mode == "VAL" and cfg[slot_i] != EMPTY_SYM:
+                                    cur_b = self.sym_info[cfg[slot_i]]
+                                    if cur_b.cls_id == b.cls_id and not cur_b.is_high and b.tier_prob > cur_b.tier_prob:
+                                        is_downgrade = True
+                                if is_downgrade:
+                                    lbl = f"{short} {b.label_range} (降档提率)"
+                                    pills.append({"slot": slot_i + 1, "text": lbl, "style": "downgrade"})
+                                    sig_parts.append(f"D:{s}")
+                                else:
+                                    lbl = f"{short} {b.label_range}"
+                                    pills.append({"slot": slot_i + 1, "text": lbl, "style": "low"})
+                                    sig_parts.append(f"L:{s}")
 
                 is_g = self.is_goal[nxt_idx]
                 key = (tuple(sig_parts), round(vn, 2))
@@ -1358,6 +1591,22 @@ class UnifiedMDPSolver:
         }
 
 
+@lru_cache(maxsize=32)
+def _get_cached_unified_solver(target_key: tuple, cost: CostConfig) -> UnifiedMDPSolver:
+    mode, req, des, target_count, tiers_t, wts_t, min_score, forb = target_key
+    tgt = UnifiedTarget(
+        mode=mode,
+        required=req,
+        desired=des,
+        target_count=target_count,
+        target_tiers=dict(tiers_t),
+        weights=dict(wts_t) if wts_t else None,
+        min_score=min_score,
+        forbidden=forb,
+    )
+    return UnifiedMDPSolver(tgt, cost)
+
+
 def solve_unified_comparison(
     slots: Sequence[Optional[str]],
     tiers: Sequence[int],
@@ -1366,21 +1615,25 @@ def solve_unified_comparison(
     cost: CostConfig,
     available_keys: Optional[int] = None,
 ) -> dict:
-    """Solve unified Effects+Values MDP with Custom Locks enabled vs Pure Blue Stones."""
-    solver_full = UnifiedMDPSolver(target, cost)
+    """Solve unified Effects+Values MDP with Custom Locks enabled vs Pure Blue Stones (cached)."""
+    t_key = target.cache_key()
+    solver_full = _get_cached_unified_solver(t_key, cost)
     res_full = solver_full.analyze_state(slots, tiers, locks, available_keys=available_keys)
     if not res_full.get("feasible"):
         return res_full
 
-    stone_cost = CostConfig(
-        perm_lock_1_stones=cost.perm_lock_1_stones,
-        perm_lock_2_stones=cost.perm_lock_2_stones,
-        keys_per_stone=cost.keys_per_stone,
-        allow_temp_lock=False,
-        temp_lock_adds_roll_stone=cost.temp_lock_adds_roll_stone,
-    )
-    solver_stone = UnifiedMDPSolver(target, stone_cost)
-    res_stone = solver_stone.analyze_state(slots, tiers, locks)
+    if not cost.allow_temp_lock:
+        res_stone = res_full
+    else:
+        stone_cost = CostConfig(
+            perm_lock_1_stones=cost.perm_lock_1_stones,
+            perm_lock_2_stones=cost.perm_lock_2_stones,
+            keys_per_stone=cost.keys_per_stone,
+            allow_temp_lock=False,
+            temp_lock_adds_roll_stone=cost.temp_lock_adds_roll_stone,
+        )
+        solver_stone = _get_cached_unified_solver(t_key, stone_cost)
+        res_stone = solver_stone.analyze_state(slots, tiers, locks)
 
     res_full["comparison"] = {
         "with_temp_lock": res_full["expected"],

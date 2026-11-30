@@ -219,6 +219,10 @@
           <!-- Right Column: Strategy HUD & Probability Analysis -->
           <div class="col-right">
             <div class="pulse-bar hidden" id="single-loading-bar"></div>
+            <div class="dirty-banner hidden" id="single-dirty-banner">
+              <span class="dirty-banner-text">目标条件或规则参数已修改 — 配置完成后请点击「执行最优解计算」更新精确策略</span>
+              <button class="btn-tac-xs dirty-banner-btn" id="btn-banner-compute">立即计算</button>
+            </div>
             <div id="eff-result-container" class="result-stack">
               <div class="standby-box">
                 <div class="standby-code">SYSTEM STANDBY</div>

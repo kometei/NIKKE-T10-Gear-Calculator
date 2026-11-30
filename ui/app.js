@@ -218,7 +218,20 @@ function bindGlobalControls() {
 
   const onCostChange = debounce(() => {
     savePrefs();
-    refreshActiveTab();
+    if (getActiveTab() === "single") {
+      markSingleTargetDirty();
+    } else {
+      solveQuadUI();
+    }
+  }, 120);
+
+  const onAvailKeysChange = debounce(() => {
+    savePrefs();
+    if (getActiveTab() === "single") {
+      if (!singleTargetDirty) solveSingleUI();
+    } else {
+      solveQuadUI();
+    }
   }, 120);
 
   allowTemp.addEventListener("change", () => {
@@ -243,7 +256,7 @@ function bindGlobalControls() {
   });
   availKeys.addEventListener("input", () => {
     state.available_keys = availKeys.value;
-    onCostChange();
+    onAvailKeysChange();
   });
 
   [
@@ -281,7 +294,30 @@ function bindGlobalControls() {
 }
 
 // ---------------- TAB 1: UNIFIED SINGLE PIECE ----------------
-const debouncedSolveSingle = debounce(() => solveSingleUI(), 130);
+let singleTargetDirty = false;
+let singleReqSeq = 0;
+
+function setSingleDirty(dirty) {
+  singleTargetDirty = dirty;
+  const btn = document.getElementById("btn-compute-single");
+  const banner = document.getElementById("single-dirty-banner");
+  if (btn) {
+    btn.classList.toggle("is-dirty", dirty);
+    const span = btn.querySelector("span");
+    if (span) span.textContent = dirty ? "目标已更新 · 点击计算" : "执行最优解计算";
+  }
+  if (banner) {
+    banner.classList.toggle("hidden", !dirty);
+  }
+}
+
+function markSingleTargetDirty() {
+  setSingleDirty(true);
+}
+
+const debouncedAutoSolveGear = debounce(() => {
+  if (!singleTargetDirty) solveSingleUI();
+}, 90);
 
 function clearSingleGear() {
   state.single.slots = [null, null, null];
@@ -289,7 +325,7 @@ function clearSingleGear() {
   state.single.locks = [false, false, false];
   showAllActions = false;
   renderSingleEditor();
-  solveSingleUI();
+  if (!singleTargetDirty) solveSingleUI();
 }
 
 function renderSingleEditor() {
@@ -360,7 +396,7 @@ function renderSingleEditor() {
       else if (!sg.tiers[idx]) sg.tiers[idx] = 11;
       showAllActions = false;
       renderSingleEditor();
-      solveSingleUI();
+      if (!singleTargetDirty) solveSingleUI();
     });
   });
 
@@ -370,7 +406,7 @@ function renderSingleEditor() {
       if (!sg.slots[idx]) return;
       sg.locks[idx] = !sg.locks[idx];
       renderSingleEditor();
-      solveSingleUI();
+      if (!singleTargetDirty) solveSingleUI();
     });
   });
 
@@ -384,7 +420,7 @@ function renderSingleEditor() {
         lbl.className = `tier-pill ${tierPillClass(t)}`;
         lbl.textContent = `T${t} · ${affixPct(sg.slots[idx], t)}`;
       }
-      debouncedSolveSingle();
+      debouncedAutoSolveGear();
     });
   });
 
@@ -462,7 +498,7 @@ function renderSingleEditor() {
         sg.forbidden.push(code);
       }
       renderSingleEditor();
-      solveSingleUI();
+      markSingleTargetDirty();
     });
   });
 
@@ -470,7 +506,7 @@ function renderSingleEditor() {
     sel.addEventListener("change", () => {
       sg.target_tiers[sel.dataset.tgttier] = Number(sel.value) || 1;
       renderSingleEditor();
-      solveSingleUI();
+      markSingleTargetDirty();
     });
   });
 
@@ -502,7 +538,7 @@ function renderSingleEditor() {
       debounce(() => {
         sg.weights[inp.dataset.wcode] = Number(inp.value) || 0;
         renderSingleEditor();
-        solveSingleUI();
+        markSingleTargetDirty();
       }, 150)
     );
   });
@@ -510,7 +546,7 @@ function renderSingleEditor() {
   wList.querySelectorAll("select[data-wtgt]").forEach((sel) => {
     sel.addEventListener("change", () => {
       sg.target_tiers[sel.dataset.wtgt] = Number(sel.value) || 1;
-      solveSingleUI();
+      markSingleTargetDirty();
     });
   });
 }
@@ -518,12 +554,14 @@ function renderSingleEditor() {
 function bindSingleStaticButtons() {
   document.getElementById("eff-reset-gear").addEventListener("click", clearSingleGear);
   document.getElementById("btn-compute-single").addEventListener("click", () => solveSingleUI());
+  const bannerBtn = document.getElementById("btn-banner-compute");
+  if (bannerBtn) bannerBtn.addEventListener("click", () => solveSingleUI());
 
   document.querySelectorAll("#eff-mode-seg .seg-mini-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.single.mode = btn.dataset.mode;
       renderSingleEditor();
-      solveSingleUI();
+      markSingleTargetDirty();
     });
   });
 
@@ -531,7 +569,7 @@ function bindSingleStaticButtons() {
     btn.addEventListener("click", () => {
       state.single.target_count = Number(btn.dataset.cnt);
       renderSingleEditor();
-      solveSingleUI();
+      markSingleTargetDirty();
     });
   });
 
@@ -539,7 +577,7 @@ function bindSingleStaticButtons() {
     "input",
     debounce((e) => {
       state.single.min_score = Number(e.target.value) || 1.0;
-      solveSingleUI();
+      markSingleTargetDirty();
     }, 150)
   );
 
@@ -555,7 +593,7 @@ function bindSingleStaticButtons() {
         if (active) sg.target_tiers[code] = t;
       }
       renderSingleEditor();
-      solveSingleUI();
+      markSingleTargetDirty();
     });
   });
 }
@@ -795,8 +833,16 @@ function renderSingleResult(res) {
 }
 
 async function solveSingleUI() {
+  const reqId = ++singleReqSeq;
   const bar = document.getElementById("single-loading-bar");
+  const btn = document.getElementById("btn-compute-single");
+  const btnSpan = btn ? btn.querySelector("span") : null;
+
+  setSingleDirty(false);
   bar.classList.remove("hidden");
+  if (btn) btn.disabled = true;
+  if (btnSpan) btnSpan.textContent = "精确计算中…";
+
   const sg = state.single;
   try {
     const res = await apiCall("solve_unified", {
@@ -816,10 +862,15 @@ async function solveSingleUI() {
       cost: state.cost,
       available_keys: state.available_keys,
     });
+    if (reqId !== singleReqSeq) return;
     lastSingleResult = res;
     renderSingleResult(res);
   } finally {
-    bar.classList.add("hidden");
+    if (reqId === singleReqSeq) {
+      bar.classList.add("hidden");
+      if (btn) btn.disabled = false;
+      if (btnSpan) btnSpan.textContent = singleTargetDirty ? "目标已更新 · 点击计算" : "执行最优解计算";
+    }
   }
 }
 
